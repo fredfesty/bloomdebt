@@ -3,8 +3,10 @@ const Q = typeof location === 'undefined' ? '' : location.search;
 export const canvas = document.getElementById('view');
 // the context is created when the page loads, so every module can simply import `gl`
 export const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance', preserveDrawingBuffer: /[?&](test|keep)/.test(Q) });
-export const caps = { ok: !!gl, err: '' };
-if (!gl) caps.err = 'This game needs WebGL 2. Please open it in a recent Chrome, Edge or Firefox with graphics acceleration switched on.';
+export const caps = { ok: !!gl, err: '', lost: false };
+// Listening from the very first moment: a graphics crash during loading must not go unnoticed and leave a black picture.
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); caps.lost = true; });
+if (!gl) caps.err = 'The browser gave this game no 3D graphics.\n\nIf other 3D games work here, the graphics process has probably crashed:\nclose every browser window, open it again and try once more.\n\nOtherwise use a recent Chrome, Edge or Firefox with graphics acceleration switched on.';
 else if (!gl.getExtension('EXT_color_buffer_float')) { caps.ok = false; caps.err = 'This graphics chip cannot draw to HDR textures, which the game needs.'; }
 else {
   gl.getExtension('OES_texture_float_linear'); gl.getExtension('EXT_float_blend');

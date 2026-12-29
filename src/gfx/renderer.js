@@ -10,7 +10,8 @@ export const QUALITY = {
   ultra: { scale: 1, fog: 28, shadow: 3072, ao: 1, det: 1024, fire: 2048 },
   high: { scale: 0.9, fog: 18, shadow: 2048, ao: 1, det: 1024, fire: 2048 },
   medium: { scale: 0.72, fog: 12, shadow: 1536, ao: 1, det: 512, fire: 1024, sky: 1024 },
-  low: { scale: 0.55, fog: 8, shadow: 1024, ao: 0, det: 512, fire: 1024, sky: 1024 },
+  low: { scale: 0.55, fog: 8, shadow: 1024, ao: 0, det: 512, fire: 1024 },
+  lite: { scale: 0.6, fog: 4, shadow: 1024, ao: 0, det: 256, fire: 1024, lite: 1, cap: 1440000 }, // small and old graphics cards, such as a GeForce GT 730
 };
 
 export class Renderer {
@@ -18,15 +19,15 @@ export class Renderer {
     this.canvas = canvas; this.q = Object.assign({}, QUALITY[quality]); this.quality = quality; this.meshes = {}; this.lists = new Map(); this.frame = 0; this.stats = { gpu: 0 };
     this.fxA = [new Float32Array(FXN * 4096), new Float32Array(FXN * 2048), new Float32Array(FXN * 4096)]; this.fxN = [0, 0, 0]; this.lA = new Float32Array(8 * 256); this.lN = 0; this.dA = new Float32Array(8 * 64); this.dN = 0;
     this.V = m4(); this.P = m4(); this.PJ = m4(); this.VP = m4(); this.VPn = m4(); this.PVP = m4(); this.IVP = m4(); this.IVPn = m4(); this.SV = m4(); this.SP = m4(); this.SVP = m4(); this.reset = true; this.dyn = 1;
-    const P = this.p = {};
+    const P = this.p = {}, LT = this.q.lite ? '#define LITE\n' : '';
     P.detH = new Program('detailH', G.DETAIL_H); P.detN = new Program('detailN', G.DETAIL_N); P.env = new Program('env', G.ENV); P.fire = new Program('fire', G.FIRE); P.planet = new Program('planet', G.PLANET); P.neb = new Program('nebula', G.NEBULA); P.noise = new Program('noise', G.NOISETEX);
-    P.gbuf = new Program('gbuffer', S.GBUF_FS, S.GBUF_VS); P.shadow = new Program('shadow', S.SHADOW_FS, S.SHADOW_VS); P.ao = new Program('ao', S.AO_FS); P.aob = new Program('aoblur', S.AOBLUR_FS); P.fog = new Program('fog', S.FOG_FS, undefined, `#define STEPS ${this.q.fog}\n`); P.fogup = new Program('fogup', S.FOGUP_FS);
-    P.light = new Program('light', S.LIGHT_FS); P.pl = new Program('points', S.PL_FS, S.PL_VS); P.taa = new Program('taa', S.TAA_FS); P.fx = new Program('fx', S.FX_FS, S.FX_VS); P.dist = new Program('distort', S.DIST_FS, S.DIST_VS); P.down = new Program('down', S.DOWN_FS); P.up = new Program('up', S.UP_FS); P.final = new Program('final', S.FINAL_FS); P.copy = new Program('copy', S.COPY_FS); P.cau = new Program('caustic', S.CAUSTIC_FS);
+    P.gbuf = new Program('gbuffer', S.GBUF_FS, S.GBUF_VS); P.shadow = new Program('shadow', S.SHADOW_FS, S.SHADOW_VS, LT); P.ao = new Program('ao', S.AO_FS); P.aob = new Program('aoblur', S.AOBLUR_FS); P.fog = new Program('fog', S.FOG_FS, undefined, LT + `#define STEPS ${this.q.fog}\n`); P.fogup = new Program('fogup', S.FOGUP_FS, undefined, LT);
+    P.light = new Program('light', S.LIGHT_FS, undefined, LT); P.pl = new Program('points', S.PL_FS, S.PL_VS); P.taa = new Program('taa', S.TAA_FS, undefined, LT); P.fx = new Program('fx', S.FX_FS, S.FX_VS); P.dist = new Program('distort', S.DIST_FS, S.DIST_VS); P.down = new Program('down', S.DOWN_FS, undefined, LT); P.up = new Program('up', S.UP_FS); P.final = new Program('final', S.FINAL_FS); P.copy = new Program('copy', S.COPY_FS); P.cau = new Program('caustic', S.CAUSTIC_FS);
   }
-  async init(assets, tick = () => { }) {
+  async init(assets, tick = () => { }) { const alive = () => { if (caps.lost || gl.isContextLost()) throw new Error('graphics lost'); };
     this.loadMeshes(assets); await tick(0.15);
     for (let i = 0; i < programs.length; i++) { let n = 0; while (!programs[i].done() && n++ < 2000) await tick(0.15 + 0.45 * i / programs.length, true); programs[i].finish(); }
-    await tick(0.6); gl.disable(gl.DITHER); this.makeTextures(); await tick(0.9); this.makeBuffers(); this.setShadow(this.q.shadow);
+    await tick(0.6); alive(); gl.disable(gl.DITHER); await this.makeTextures(async () => { gl.flush(); alive(); await tick(0.75); }); await tick(0.9); alive(); this.makeBuffers(); this.setShadow(this.q.shadow);
   }
   // ---------------------------------------------------------------- resources
   loadMeshes(list) {
@@ -48,14 +49,16 @@ export class Renderer {
     const mk = (attrs) => { const v = gl.createVertexArray(), b = gl.createBuffer(); gl.bindVertexArray(v); gl.bindBuffer(gl.ARRAY_BUFFER, b); for (let i = 0; i < attrs; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, attrs * 16, i * 16); gl.vertexAttribDivisor(i, 1); } gl.bindVertexArray(null); return { v, b }; };
     this.fxV = mk(4); this.lV = mk(2); this.dV = mk(2);
   }
-  makeTextures() {
+  async makeTextures(rest = async () => { }) { // the browser gets a breath between the heavy pictures, so the graphics driver never waits too long on one
+
+    const strips = async (pr, t, u, o) => { const f = fbo([t], null, o), n = this.q.lite ? 16 : 4, s = t.h / n; for (let i = 0; i < n; i++) { target(f); gl.enable(gl.SCISSOR_TEST); gl.scissor(0, i * s, t.w, s); pr.use(u); tri(); gl.disable(gl.SCISSOR_TEST); await rest(); } freeFbo(f); };
     const { det, fire } = this.q, p = this.p, mip = s => floor(Math.log2(s)) + 1, one = (pr, t, u, o) => { const f = fbo([t], null, o); target(f); pr.use(u); tri(); freeFbo(f); }; blend(null); gl.disable(gl.DEPTH_TEST);
     this.det = tex(det, det, 'rgba8', { layers: 8, mips: mip(det), wrap: 'repeat', filter: 'mip', aniso: 4 }); const H = tex(det, det, 'rgba16f', { wrap: 'repeat' });
-    for (let l = 0; l < 8; l++) { one(p.detH, H, { uL: l }); one(p.detN, this.det, { uH: H, uL: l, uN: det }, { layer: l }); } gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.det.t); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); freeTex(H);
+    for (let l = 0; l < 8; l++) { one(p.detH, H, { uL: l }); one(p.detN, this.det, { uH: H, uL: l, uN: det }, { layer: l }); if (l % 2) await rest(); } gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.det.t); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); freeTex(H);
     this.envT = tex(256, 256, 'rgba16f', { mips: 7, filter: 'mip' }); for (let m = 0; m < 7; m++) one(p.env, this.envT, { uR: m / 6 }, { mip: m });
-    this.fire = tex(fire, fire, 'rgba8', { layers: 2 }); for (let l = 0; l < 2; l++) one(p.fire, this.fire, { uSeed: l + 1 }, { layer: l });
-    const sky = this.q.sky || 2048, sm = Math.log2(sky) + 1; this.planet = tex(sky, sky, 'rgba8', { mips: sm, wrap: 'repeat', filter: 'mip', aniso: 4 }); one(p.planet, this.planet, {}); gl.bindTexture(gl.TEXTURE_2D, this.planet.t); gl.generateMipmap(gl.TEXTURE_2D);
-    this.neb = tex(sky, sky, 'rgba16f', { mips: sm, wrap: 'repeat', filter: 'mip' }); one(p.neb, this.neb, {}); gl.bindTexture(gl.TEXTURE_2D, this.neb.t); gl.generateMipmap(gl.TEXTURE_2D);
+    this.fire = tex(fire, fire, 'rgba8', { layers: 2 }); for (let l = 0; l < 2; l++) { await strips(p.fire, this.fire, { uSeed: l + 1 }, { layer: l }); }
+    const sky = this.q.lite ? 256 : 1024, sm = Math.log2(sky) + 1; this.planet = tex(sky, sky, 'rgba8', { mips: sm, wrap: 'repeat', filter: 'mip', aniso: 4 }); await strips(p.planet, this.planet, {}); gl.bindTexture(gl.TEXTURE_2D, this.planet.t); gl.generateMipmap(gl.TEXTURE_2D);
+    this.neb = tex(sky, sky, 'rgba16f', { mips: sm, wrap: 'repeat', filter: 'mip' }); await strips(p.neb, this.neb, {}); gl.bindTexture(gl.TEXTURE_2D, this.neb.t); gl.generateMipmap(gl.TEXTURE_2D);
     this.noise = tex(512, 512, 'rgba8', { mips: 10, wrap: 'repeat', filter: 'mip' }); one(p.noise, this.noise, {}); gl.bindTexture(gl.TEXTURE_2D, this.noise.t); gl.generateMipmap(gl.TEXTURE_2D);
     this.cau = tex(512, 512, 'rgba16f', { mips: 10, wrap: 'repeat', filter: 'mip' }); this.cauF = fbo([this.cau]);
   }
@@ -65,7 +68,7 @@ export class Renderer {
     if (this.T) { for (const k in this.T) freeTex(this.T[k]); for (const k in this.F) freeFbo(this.F[k]); for (const b of this.bl) { freeTex(b.t); freeFbo(b.f); } } const hw = (w + 1) >> 1, hh = (h + 1) >> 1;
     const T = this.T = { g0: tex(w, h, 'rgba8', { filter: 'nearest' }), g1: tex(w, h, 'rgba16f', { filter: 'nearest' }), g2: tex(w, h, 'r11g11b10', { filter: 'nearest' }), vel: tex(w, h, 'rg16f', { filter: 'nearest' }), d: tex(w, h, 'd32', { filter: 'nearest' }), ao0: tex(hw, hh, 'rg16f'), ao1: tex(hw, hh, 'rg16f'), fog: tex(hw, hh, 'rgba16f'), lit: tex(w, h, 'rgba16f'), h0: tex(w, h, 'rgba16f'), h1: tex(w, h, 'rgba16f'), hdr: tex(w, h, 'rgba16f'), ds: tex(hw, hh, 'rg16f') };
     this.F = { g: fbo([T.g0, T.g1, T.g2, T.vel], T.d), ao0: fbo([T.ao0]), ao1: fbo([T.ao1]), fog: fbo([T.fog]), lit: fbo([T.lit]), h0: fbo([T.h0]), h1: fbo([T.h1]), hdr: fbo([T.hdr]), ds: fbo([T.ds]) };
-    this.bl = []; let bw = hw, bh = hh; for (let i = 0; i < 7 && min(bw, bh) > 4; i++) { const t = tex(bw, bh, 'rgba16f'); this.bl.push({ t, f: fbo([t]), w: bw, h: bh }); bw = (bw + 1) >> 1; bh = (bh + 1) >> 1; } this.reset = true;
+    this.bl = []; let bw = hw, bh = hh; for (let i = 0; i < (this.q.lite ? 5 : 7) && min(bw, bh) > 4; i++) { const t = tex(bw, bh, 'rgba16f'); this.bl.push({ t, f: fbo([t]), w: bw, h: bh }); bw = (bw + 1) >> 1; bh = (bh + 1) >> 1; } this.reset = true;
   }
   // ---------------------------------------------------------------- submission
   begin() { for (const k in this.meshes) this.meshes[k].n = 0; this.fxN[0] = this.fxN[1] = this.fxN[2] = 0; this.lN = 0; this.dN = 0; }
@@ -78,7 +81,7 @@ export class Renderer {
     let A = this.fxA[layer], i = this.fxN[layer]++ * FXN; if (i + FXN > A.length) { const n = new Float32Array(A.length * 2); n.set(A); A = this.fxA[layer] = n; }
     A[i] = x; A[i + 1] = y; A[i + 2] = z; A[i + 3] = type; A[i + 4] = hw; A[i + 5] = hh; A[i + 6] = rot; A[i + 7] = age; A[i + 8] = r; A[i + 9] = g; A[i + 10] = b; A[i + 11] = a; A[i + 12] = seed; A[i + 13] = p1; A[i + 14] = p2; A[i + 15] = soft;
   }
-  light(x, y, z, rad, r, g, b, air = 1) { if (this.lN >= 256) return; const i = this.lN++ * 8, A = this.lA; A[i] = x; A[i + 1] = y; A[i + 2] = z; A[i + 3] = rad; A[i + 4] = r; A[i + 5] = g; A[i + 6] = b; A[i + 7] = air; }
+  light(x, y, z, rad, r, g, b, air = 1) { if (this.lN >= 256 || this.q.lite && this.lN >= 72) return; if (this.q.lite) rad *= .8; const i = this.lN++ * 8, A = this.lA; A[i] = x; A[i + 1] = y; A[i + 2] = z; A[i + 3] = rad; A[i + 4] = r; A[i + 5] = g; A[i + 6] = b; A[i + 7] = air; }
   distort(x, y, z, rad, k, type = 0, seed = 0) { if (this.dN >= 64) return; const i = this.dN++ * 8, A = this.dA; A[i] = x; A[i + 1] = y; A[i + 2] = z; A[i + 3] = rad; A[i + 4] = k; A[i + 5] = type; A[i + 6] = seed; A[i + 7] = 0; }
   // ---------------------------------------------------------------- frame
   drawMeshes(pr, shadow) {
@@ -98,8 +101,10 @@ export class Renderer {
     const sea = E.sea || [0, 0, .1, 0], sp = E.spot, water = { uCau: this.cau, uSea: sea, uSpP: sp ? sp.p : [0, 0, 0, 1], uSpD: sp ? sp.d : [1, 0, 0, .9], uSpC: sp ? sp.c : [0, 0, 0, 0] }; if (sea[0] > 0 || sea[1] > 0) { gl.disable(gl.DEPTH_TEST); blend(null); target(this.cauF); p.cau.use({ uTime: time }); tri(); gl.bindTexture(gl.TEXTURE_2D, this.cau.t); gl.generateMipmap(gl.TEXTURE_2D); }
     // shadow map, snapped to texels
     const L = E.L, c = E.focus || [cam.at[0], cam.at[1], -8], hx = E.shX || 34, hy = E.shY || 24, hz = E.shZ || 15; lookAt(this.SV, [c[0] + L[0] * 80, c[1] + L[1] * 80, c[2] + L[2] * 80], c, [0, 1, 0.01]); let r = 0, u = 0, z0 = 1e9, z1 = -1e9; const s = this.SV; for (let i = 0; i < 8; i++) { const x = (i & 1 ? hx : -hx), y = (i & 2 ? hy : -hy), z = (i & 4 ? hz : -hz); r = max(r, Math.abs(s[0] * x + s[4] * y + s[8] * z)); u = max(u, Math.abs(s[1] * x + s[5] * y + s[9] * z)); const d = s[2] * x + s[6] * y + s[10] * z; z0 = min(z0, d); z1 = max(z1, d); }
+    if (!this.q.lite || this.reset || cam.cut || !(fr & 1)) { // small cards redraw the shadows every other frame
     const tx = 2 * r / this.shN, ty = 2 * u / this.shN, ox = s[0] * c[0] + s[4] * c[1] + s[8] * c[2], oy = s[1] * c[0] + s[5] * c[1] + s[9] * c[2], sx = ox - Math.round(ox / tx) * tx, sy = oy - Math.round(oy / ty) * ty; ortho(this.SP, -r - sx, r - sx, -u - sy, u - sy, 80 - z1 - 6, 80 - z0 + 2); mul4(this.SVP, this.SP, this.SV);
     target(this.shF); gl.depthMask(true); gl.clearDepth(1); gl.clear(gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); blend(null); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.6, 3); gl.disable(gl.CULL_FACE); p.shadow.use({ uVP: this.SVP, uTime: time }); this.drawMeshes(p.shadow, true); gl.disable(gl.POLYGON_OFFSET_FILL);
+    }
     // g-buffer
     target(F.g); gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]); gl.clearBufferfv(gl.COLOR, 1, [0, 0, 1, 0]); gl.clearBufferfv(gl.COLOR, 2, [0, 0, 0, 0]); gl.clearBufferfv(gl.COLOR, 3, [0, 0, 0, 0]); gl.clearBufferfv(gl.DEPTH, 0, [1]); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
     p.gbuf.use({ uVP: this.VP, uVPn: this.VPn, uPVP: this.PVP, uTime: time, uDet: this.det, uNoise: this.noise, uCam: cam.eye }); this.drawMeshes(p.gbuf, false); gl.disable(gl.CULL_FACE); gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
@@ -124,6 +129,11 @@ export class Renderer {
     // grade and output
     blend(null); target(null, this.W, this.H); p.final.use({ uT: T.hdr, uB: this.bl[0].t, uDs: T.ds, uPx: px, uRes: [this.W, this.H], uTint: E.tint || [1, 1, 1], uLift: E.lift || [0, 0, 0], uExp: E.exp ?? 1, uBl: (E.bloom ?? 0.10) / 3, uCa: E.ca ?? 1, uVig: E.vig ?? 0.45, uSat: E.sat ?? 1.08, uCon: E.con ?? 1.06, uGrain: E.grain ?? 0.022, uTime: time, uFade: E.fade ?? 1, uFlash: E.flash || 0, uFlashC: E.flashC || [1, 1, 1], uCrt: E.crt ? 1 : 0, uSharp: E.sharp ?? 0.55, uWob: E.wob || 0 }); tri();
     this.PVP.set(this.VPn); this.timerEnd(tq);
+  }
+  // Is there a picture at all? Reads one line of the screen without making the graphics card wait; the answer comes a few frames later.
+  look() {
+    if (this.pk) { const k = this.pk, s = gl.clientWaitSync(k.s, 0, 0); if (s === gl.TIMEOUT_EXPIRED) return null; gl.deleteSync(k.s); this.pk = null; const a = new Uint8Array(k.n * 4); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, k.b); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, a); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); gl.deleteBuffer(k.b); let m = 0; for (let i = 0; i < a.length; i++) if ((i & 3) !== 3 && a[i] > m) m = a[i]; return m; }
+    const b = gl.createBuffer(), n = this.W; gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, b); gl.bufferData(gl.PIXEL_PACK_BUFFER, n * 4, gl.STREAM_READ); gl.readPixels(0, this.H >> 1, n, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); this.pk = { b, n, s: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) }; return null;
   }
   timerStart() { const t = caps.timer; if (!t) return null; this.tq = this.tq || []; while (this.tq.length && gl.getQueryParameter(this.tq[0], gl.QUERY_RESULT_AVAILABLE)) { const q = this.tq.shift(); if (!gl.getParameter(t.GPU_DISJOINT_EXT)) { const ms = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6; this.stats.gpu += (ms - this.stats.gpu) * 0.1; this.stats.last = ms; } gl.deleteQuery(q); } if (this.tq.length > 6) return null; const q = gl.createQuery(); gl.beginQuery(t.TIME_ELAPSED_EXT, q); return q; }
   timerEnd(q) { if (q) { gl.endQuery(caps.timer.TIME_ELAPSED_EXT); this.tq.push(q); } }

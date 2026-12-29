@@ -30,8 +30,10 @@ const Q = typeof location === 'undefined' ? '' : location.search;
 const canvas = document.getElementById('view');
 // the context is created when the page loads, so every module can simply import `gl`
 const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance', preserveDrawingBuffer: /[?&](test|keep)/.test(Q) });
-const caps = { ok: !!gl, err: '' };
-if (!gl) caps.err = 'This game needs WebGL 2. Please open it in a recent Chrome, Edge or Firefox with graphics acceleration switched on.';
+const caps = { ok: !!gl, err: '', lost: false };
+// Listening from the very first moment: a graphics crash during loading must not go unnoticed and leave a black picture.
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); caps.lost = true; });
+if (!gl) caps.err = 'The browser gave this game no 3D graphics.\n\nIf other 3D games work here, the graphics process has probably crashed:\nclose every browser window, open it again and try once more.\n\nOtherwise use a recent Chrome, Edge or Firefox with graphics acceleration switched on.';
 else if (!gl.getExtension('EXT_color_buffer_float')) { caps.ok = false; caps.err = 'This graphics chip cannot draw to HDR textures, which the game needs.'; }
 else {
   gl.getExtension('OES_texture_float_linear'); gl.getExtension('EXT_float_blend');
@@ -258,7 +260,13 @@ void main(){
 
 const SHADOW_VS = COM + DEFORM + MESH_IN + `uniform mat4 uVP;out vec3 vP;flat out float vB;
 void main(){vec3 p=uB0+aPos*uB1,n=octD(aNrm);int lk=int(aPar.w*255.+.5);p=deform(p,n,iB.z,fract(iB.w),uTime,lk>>4);vP=p;vB=iB.y+(iA.w<-.5?2.:0.);vec4 h=vec4(p,1.);gl_Position=uVP*vec4(dot(iR0,h),dot(iR1,h),dot(iR2,h),1.);}`;
-const SHADOW_FS = `in vec3 vP;flat in float vB;void main(){if(vB>.55)discard;}`;
+const SHADOW_FS = `in vec3 vP;flat in float vB;
+#ifdef LITE
+void main(){}
+#else
+void main(){if(vB>.55)discard;}
+#endif
+`;
 
 // half resolution ambient occlusion, linear depth in g
 const AO_FS = COM + `in vec2 uv;out vec2 o;uniform sampler2D uD,uN;uniform mat4 uIVP,uV;uniform vec2 uPx,uZ;uniform float uF,uFrame;
@@ -271,7 +279,13 @@ const AOBLUR_FS = `in vec2 uv;out vec2 o;uniform sampler2D uT;uniform vec2 uDir;
 
 const SHADOWFN = `
 uniform sampler2DShadow uSh;uniform mat4 uSVP;uniform float uShT;
-float shad(vec3 P,vec3 N,float nl,float j){vec4 s=uSVP*vec4(P+N*(.045+.10*(1.-nl)),1.);vec3 q=s.xyz*.5+.5;if(any(lessThan(q,vec3(0.)))||any(greaterThan(q,vec3(1.))))return 1.;q.z-=.00035;float r=0.;for(int i=0;i<10;i++){float a=(float(i)+j)*2.39996,l=sqrt((float(i)+.5)/10.)*2.6;r+=texture(uSh,vec3(q.xy+vec2(cos(a),sin(a))*l*uShT,q.z));}return r/10.;}
+float shad(vec3 P,vec3 N,float nl,float j){vec4 s=uSVP*vec4(P+N*(.045+.10*(1.-nl)),1.);vec3 q=s.xyz*.5+.5;if(any(lessThan(q,vec3(0.)))||any(greaterThan(q,vec3(1.))))return 1.;q.z-=.00035;
+#ifdef LITE
+const int SN=4;
+#else
+const int SN=10;
+#endif
+float r=0.;for(int i=0;i<SN;i++){float a=(float(i)+j)*2.39996,l=sqrt((float(i)+.5)/float(SN))*2.6;r+=texture(uSh,vec3(q.xy+vec2(cos(a),sin(a))*l*uShT,q.z));}return r/float(SN);}
 float shad1(vec3 P){vec4 s=uSVP*vec4(P,1.);vec3 q=s.xyz*.5+.5;if(any(lessThan(q.xy,vec2(0.)))||any(greaterThan(q.xy,vec2(1.))))return 1.;return texture(uSh,vec3(q.xy,q.z-.0004));}
 `;
 // light focused by waves: every texel looks up which patch of the surface refracts onto it. Tiles in both directions.
@@ -295,7 +309,10 @@ float V_S(float nl,float nv,float a){float k=a*.5;return .25/((nl*(1.-k)+k)*(nv*
 vec3 envB(vec3 f,float r,float nv){vec4 c0=vec4(-1.,-.0275,-.572,.022),c1=vec4(1.,.0425,1.04,-.04),q=r*c0+c1;float a=min(q.x*q.x,exp2(-9.28*nv))*q.x+q.y;vec2 ab=vec2(-1.04,1.04)*a+q.zw;return f*ab.x+ab.y;}
 vec3 lit(vec3 N,vec3 V,vec3 L,vec3 alb,vec3 f0,float r,float org){vec3 H=normalize(V+L);float nl=dot(N,L),nv=max(dot(N,V),.02),nh=max(dot(N,H),0.),vh=max(dot(V,H),0.),a=max(r*r,.003);float w=org*.45;float df=max((nl+w)/((1.+w)*(1.+w)),0.);nl=max(nl,0.);vec3 F=f0+(1.-f0)*pow(max(1.-vh,0.),5.);vec3 sss=org*alb*vec3(1.2,.35,.25)*.30*pow(max(dot(V,-normalize(L+N*.35)),0.),2.);return alb*df*(1.-F)/3.14159+F*D_G(nh,a)*V_S(nl,nv,a)*nl+sss;}
 `;
-const LIGHT_FS = COM + SHADOWFN + BRDF + WATER + `in vec2 uv;out vec4 o;
+// broken numbers stop here: one bad pixel would otherwise spread through the bloom and black out the whole picture
+const FIN = `vec3 fin(vec3 c){return vec3(c.r>=0.&&c.r<600.?c.r:c.r>=600.?600.:0.,c.g>=0.&&c.g<600.?c.g:c.g>=600.?600.:0.,c.b>=0.&&c.b<600.?c.b:c.b>=600.?600.:0.);}
+`;
+const LIGHT_FS = COM + FIN + SHADOWFN + BRDF + WATER + `in vec2 uv;out vec4 o;
 uniform sampler2D uG0,uG1,uG2,uD,uAO,uEnv,uNoise,uPlanetT,uNebT;uniform mat4 uIVP;uniform vec3 uCam,uL,uKey,uSky,uGnd,uFillD,uFill,uRim,uEnvK,uEnvS,uEnvR;uniform float uFrame,uTime,uSpace;uniform vec3 uPlC;uniform vec2 uPlO;uniform float uPlR;uniform vec4 uDeep;uniform float uSunZ;
 vec3 env(vec3 r,float ro){vec3 e=textureLod(uEnv,octE(r)*.5+.5,ro*6.).rgb;return e.r*uEnvK+e.g*uEnvS+e.b*uEnvR;}
 vec3 space(vec3 rd){
@@ -314,33 +331,57 @@ void main(){float d=texture(uD,uv).r;vec4 h=uIVP*vec4(vec3(uv,d)*2.-1.,1.);vec3 
  vec3 ky=uKey*sh;if(uSea.x>0.){vec2 q=(P.xy-uL.xy/uL.z*P.z)*uSea.z;ky*=mix(vec3(1.),.26+vec3(texture(uCau,q).r,texture(uCau,q+vec2(.005,.002)).r,texture(uCau,q+vec2(.010,.004)).r)*.92,uSea.x);}
  vec3 c=lit(N,V,uL,df,f0,r,org)*ky;
  if(uSpC.a>0.){vec3 l=uSpP.xyz-P;float d2=length(l);l/=d2;float k=smoothstep(uSpD.w,uSpD.w+(1.-uSpD.w)*.6,dot(-l,uSpD.xyz));c+=lit(N,V,l,df,f0,max(r,.2),org)*uSpC.rgb*k*pow(sat(1.-d2/uSpP.w),1.3)/(1.+d2*d2*.010)*mix(.25,1.,occ);}
+
+#ifdef LITE
+ c+=df*max(dot(N,uFillD)*.8+.2,0.)*.32*uFill*mix(.25,1.,occ);
+#else
  c+=lit(N,V,uFillD,df,f0,max(r,.25),org)*uFill*mix(.25,1.,occ);
+#endif
+
  vec3 amb=mix(uGnd,uSky,N.z*.5+.5);c+=df*amb*occ*(1.+.35*alb*(1.-occ));
  vec3 R=reflect(-V,N);float so=sat(pow(nv+occ,exp2(-16.*r-1.))-1.+occ);c+=env(R,r)*envB(f0,r,nv)*so;
  float fr=pow(max(1.-nv,0.),3.);c+=uRim*fr*(.12+hero*.95)*(.4+.6*occ)*(.35+.65*sat(N.y*.6+.5));c*=1.+hero*.22;c*=mix(vec3(1.),uDeep.rgb,smoothstep(-1.3,-uDeep.w,P.z));
- o=vec4(c+em,1.);}`;
+ o=vec4(fin(c+em),1.);}`;
 
 const PL_VS = `layout(location=0) in vec4 iP;layout(location=1) in vec4 iC;uniform mat4 uV;uniform vec2 uPr;flat out vec4 vP,vC;
 void main(){vec2 k=vec2(float(gl_VertexID&1),float(gl_VertexID>>1));vec3 c=(uV*vec4(iP.xyz,1.)).xyz;float r=iP.w,n=-c.z-r,f=-c.z+r;vP=iP;vC=iC;if(n<.2){if(f<.2){gl_Position=vec4(2.,2.,2.,1.);return;}gl_Position=vec4(k*2.-1.,0.,1.);return;}
  vec2 lo=min((c.xy-r)/n,(c.xy-r)/f),hi=max((c.xy+r)/n,(c.xy+r)/f);gl_Position=vec4(clamp(mix(lo,hi,k)*uPr,-1.,1.),0.,1.);}`;
-const PL_FS = COM + BRDF + `flat in vec4 vP,vC;out vec4 o;uniform sampler2D uG0,uG1,uD,uAO,uFogT;uniform mat4 uIVP;uniform vec3 uCam;uniform vec2 uPx;uniform float uAir;
+const PL_FS = COM + FIN + BRDF + `flat in vec4 vP,vC;out vec4 o;uniform sampler2D uG0,uG1,uD,uAO,uFogT;uniform mat4 uIVP;uniform vec3 uCam;uniform vec2 uPx;uniform float uAir;
 void main(){vec2 uv=gl_FragCoord.xy*uPx;float d=texture(uD,uv).r;vec4 h=uIVP*vec4(vec3(uv,d)*2.-1.,1.);vec3 P=h.xyz/h.w,E=P-uCam;float eL=length(E);vec3 D=E/eL,c=vec3(0);
  vec3 q=vP.xyz-uCam;float tc=dot(q,D),hh=sqrt(max(dot(q,q)-tc*tc,0.)+.10);if(hh<vP.w){float w=1.-hh/vP.w;c+=vC.rgb*vC.a*uAir*w*w*(atan((eL-tc)/hh)+atan(min(tc,60.)/hh))/hh;}
  if(d<1.){vec3 L=vP.xyz-P;float l2=dot(L,L);if(l2<vP.w*vP.w){float l=sqrt(l2);L/=l;vec4 g0=texture(uG0,uv),g1=texture(uG1,uv);vec3 alb=g0.rgb*g0.rgb,N=octD(g1.xy);float fl=floor(g1.w),org=mod(fl,2.),ao=fract(g1.w)*texture(uAO,uv).x;float t=l/vP.w;t*=t;t*=t;float a=(1.-t)*(1.-t)/(l2+.55);
   float T=texture(uFogT,uv).a;c+=lit(N,-D,L,alb*(1.-g0.a),mix(vec3(.04),alb,g0.a),max(g1.z,.12),org)*vC.rgb*a*T*mix(.3,1.,ao)*3.;}}
- o=vec4(c,0.);}`;
+ o=vec4(fin(c),0.);}`;
 const FOGUP_FS = `in vec2 uv;out vec4 o;uniform sampler2D uT,uAO,uD;uniform vec2 uPx,uZ;float lin(float d){return uZ.x*uZ.y/(uZ.y-d*(uZ.y-uZ.x));}
-void main(){float z=min(lin(texture(uD,uv).r),1e4);vec4 s=vec4(0);float w=0.;for(int i=0;i<9;i++){vec2 q=uv+vec2(i%3-1,i/3-1)*uPx;float k=1./(.04+abs(texture(uAO,q).y-z)/z)*(i==4?2.:1.);s+=texture(uT,q)*k;w+=k;}o=s/w;}`;
+void main(){float z=min(lin(texture(uD,uv).r),1e4);vec4 s=vec4(0);
+#ifdef LITE
+const int FS=2;
+#else
+const int FS=1;
+#endif
+float w=0.;for(int i=0;i<9;i+=FS){vec2 q=uv+vec2(i%3-1,i/3-1)*uPx;float k=1./(.04+abs(texture(uAO,q).y-z)/z)*(i==4?2.:1.);s+=texture(uT,q)*k;w+=k;}o=s/w;}`;
 
-const TAA_FS = `in vec2 uv;out vec4 o;uniform sampler2D uC,uH,uVel,uD;uniform vec2 uPx;uniform float uReset;
+const TAA_FS = FIN + `in vec2 uv;out vec4 o;uniform sampler2D uC,uH,uVel,uD;uniform vec2 uPx;uniform float uReset;
 vec3 Y(vec3 c){return vec3(dot(c,vec3(.25,.5,.25)),dot(c,vec3(.5,0.,-.5)),dot(c,vec3(-.25,.5,-.25)));}vec3 R(vec3 c){return vec3(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z);}
 vec3 tm(vec3 c){return c/(1.+max(c.r,max(c.g,c.b)));}vec3 it(vec3 c){return c/max(1.-max(c.r,max(c.g,c.b)),1e-3);}
 vec3 cr(vec2 p){vec2 sz=1./uPx,q=p*sz-.5,f=fract(q),b=floor(q)+.5;vec2 w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(-.5+.5*f),w=w1+w2,o2=w2/w,a=(b-1.)*uPx,c=(b+2.)*uPx,m=(b+o2)*uPx;
  vec3 s=texture(uH,vec2(m.x,a.y)).rgb*w.x*w0.y+texture(uH,vec2(a.x,m.y)).rgb*w0.x*w.y+texture(uH,m).rgb*w.x*w.y+texture(uH,vec2(c.x,m.y)).rgb*w3.x*w.y+texture(uH,vec2(m.x,c.y)).rgb*w.x*w3.y;float t=w.x*w0.y+w0.x*w.y+w.x*w.y+w3.x*w.y+w.x*w3.y;return max(s/t,0.);}
-void main(){vec3 c=texture(uC,uv).rgb;if(uReset>.5){o=vec4(c,1.);return;}vec2 best=vec2(0);float bd=2.;vec3 m1=vec3(0),m2=vec3(0);
- for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 q=vec2(x,y)*uPx;float d=texture(uD,uv+q).r;if(d<bd){bd=d;best=q;}vec3 s=Y(tm(texture(uC,uv+q).rgb));m1+=s;m2+=s*s;}
+void main(){vec3 c=fin(texture(uC,uv).rgb);if(uReset>.5){o=vec4(c,1.);return;}vec2 best=vec2(0);float bd=2.;vec3 m1=vec3(0),m2=vec3(0);
+
+#ifdef LITE
+ const float TN=5.;for(int i=0;i<5;i++){vec2 q=vec2(i==1?-1:i==2?1:0,i==3?-1:i==4?1:0)*uPx;
+#else
+ const float TN=9.;for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 q=vec2(x,y)*uPx;
+#endif
+ float d=texture(uD,uv+q).r;if(d<bd){bd=d;best=q;}vec3 s=Y(tm(fin(texture(uC,uv+q).rgb)));m1+=s;m2+=s*s;}
  vec2 v=texture(uVel,uv+best).xy,h=uv-v;if(any(lessThan(h,vec2(0)))||any(greaterThan(h,vec2(1)))){o=vec4(c,1.);return;}
- m1/=9.;vec3 sg=sqrt(max(m2/9.-m1*m1,0.));vec3 H=Y(tm(cr(h))),e=sg*1.15+.002,k=H-m1,u=abs(k/e);float mm=max(u.x,max(u.y,u.z));if(mm>1.)H=m1+k/mm;
+ m1/=TN;vec3 sg=sqrt(max(m2/TN-m1*m1,0.));
+#ifdef LITE
+vec3 hc=texture(uH,h).rgb;
+#else
+vec3 hc=cr(h);
+#endif
+vec3 H=Y(tm(fin(hc))),e=sg*1.15+.002,k=H-m1,u=abs(k/e);float mm=max(u.x,max(u.y,u.z));if(mm>1.)H=m1+k/mm;
  vec3 C=Y(tm(c));float a=mix(.085,.22,clamp(length(v/uPx)*.03,0.,1.));o=vec4(it(clamp(R(mix(H,C,a)),0.,.999)),1.);}`;
 
 // all sprites, beams and particles
@@ -349,7 +390,7 @@ out vec2 q;out vec3 vW;flat out vec4 vA,vB,vC,vD;
 void main(){vec2 k=vec2(float(gl_VertexID&1),float(gl_VertexID>>1))*2.-1.;q=k;vA=iA;vB=iB;vC=iC;vD=iD;int t=int(iA.w+.5);vec3 p=iA.xyz;float c=cos(iB.z),s=sin(iB.z);
  bool ax=t==1||t==7||t==8||t==9||t==10||t==11||t==13||t==19||t==20||t==16||t==25;vec3 X,Y;if(ax){X=normalize(vec3(c,s,t==1?iD.y:0.));Y=normalize(cross(uCam-p,X));}else{X=uCR*c+uCU*s;Y=-uCR*s+uCU*c;}
  p+=X*k.x*iB.x+Y*k.y*iB.y;vW=p;gl_Position=uVP*vec4(p,1.);}`;
-const FX_FS = COM + `in vec2 q;in vec3 vW;flat in vec4 vA,vB,vC,vD;out vec4 o;uniform sampler2D uD,uNoise;uniform sampler2DArray uFire;uniform mat4 uIVP;uniform vec2 uPx,uZ;uniform vec3 uCam,uAmb,uKeyC;uniform float uTime;
+const FX_FS = COM + FIN + `in vec2 q;in vec3 vW;flat in vec4 vA,vB,vC,vD;out vec4 o;uniform sampler2D uD,uNoise;uniform sampler2DArray uFire;uniform mat4 uIVP;uniform vec2 uPx,uZ;uniform vec3 uCam,uAmb,uKeyC;uniform float uTime;
 float lin(float d){return uZ.x*uZ.y/(uZ.y-d*(uZ.y-uZ.x));}
 vec4 flip(vec2 p,float t,float l){t=clamp(t,0.,.9999)*63.;float a=floor(t),f=t-a;vec2 u=p*.5+.5;vec2 A=(vec2(mod(a,8.),7.-floor(a/8.))+u)/8.;float b=min(a+1.,63.);vec2 B=(vec2(mod(b,8.),7.-floor(b/8.))+u)/8.;return mix(textureLod(uFire,vec3(A,l),0.),textureLod(uFire,vec3(B,l),0.),f);}
 vec3 bb(float h){return vec3(1.,.17,.018)*smoothstep(.04,.60,h)*1.05+vec3(1.,.47,.07)*pow(h,2.6)*1.55+vec3(1.,.85,.55)*pow(h,7.)*1.9;}
@@ -387,15 +428,21 @@ void main(){int t=int(vA.w+.5);float age=vB.w,r=length(q),sd=vD.x;vec3 c=vC.rgb;
  else if(t==26){float pu=.5+.5*sin(uTime*16.+sd*6.28),body=smoothstep(.66,.60,r),rim=smoothstep(.96,.88,r),core=smoothstep(.34+.05*pu,.27+.05*pu,r);R=vec4(mix(c*1.7,vec3(3.2),core)*body,rim)*a;}
  else if(t==27){float e=smoothstep(.98,.94,r),ring=smoothstep(.05,.02,abs(r-.80)),ba=smoothstep(.27,.24,abs(q.y))*smoothstep(.74,.70,abs(q.x)),ln=step(.5,fract(q.x*4.5+.25))*smoothstep(.15,.12,abs(q.y)),pa=step(.86,texture(uNoise,q*.6+sd).x);vec3 k=mix(vec3(1.9,1.75,1.45),c*1.4,max(ring,ba*(1.-ln)));R=vec4(k*(1.-.35*pa),1.)*e*a;}
  if(vD.w>-.5&&t!=10){float z=lin(texture(uD,gl_FragCoord.xy*uPx).r),f=lin(gl_FragCoord.z);if(f>z+.03)discard;if(vD.w>0.)R*=sat((z-f)/vD.w);}
- o=R;}`;
+ o=vec4(fin(R.rgb),R.a>=0.&&R.a<=1.?R.a:R.a>1.?1.:0.);}`;
 
 const DIST_VS = `layout(location=0) in vec4 iA;layout(location=1) in vec4 iB;uniform mat4 uVP;uniform vec3 uCR,uCU;out vec2 q;flat out vec4 vB;void main(){vec2 k=vec2(float(gl_VertexID&1),float(gl_VertexID>>1))*2.-1.;q=k;vB=iB;gl_Position=uVP*vec4(iA.xyz+(uCR*k.x+uCU*k.y)*iA.w,1.);}`;
 const DIST_FS = `in vec2 q;flat in vec4 vB;out vec4 o;uniform sampler2D uNoise;uniform float uTime;void main(){float r=length(q);vec2 d=vec2(0);if(vB.y<.5){float w=.22;float g=smoothstep(w,0.,abs(r-(1.-w)));d=q/max(r,.01)*g*vB.x;}else{float g=smoothstep(1.,.1,r);d=(vec2(texture(uNoise,q*.22+vec2(vB.z,-uTime*.9)).x,texture(uNoise,q*.25+vec2(-uTime*.7,vB.z)).y)-.5)*g*vB.x;}o=vec4(d,0.,0.);}`;
 
-const DOWN_FS = `in vec2 uv;out vec4 o;uniform sampler2D uT;uniform vec2 uPx;uniform float uFirst;
-vec4 w(vec4 c){float k=uFirst>.5?1./(1.+max(c.r,max(c.g,c.b))*.25):1.;return vec4(min(c.rgb,vec3(400.))*k,k);}
+const DOWN_FS = FIN + `in vec2 uv;out vec4 o;uniform sampler2D uT;uniform vec2 uPx;uniform float uFirst;
+vec4 w(vec4 c){c.rgb=fin(c.rgb);float k=uFirst>.5?1./(1.+max(c.r,max(c.g,c.b))*.25):1.;return vec4(min(c.rgb,vec3(400.))*k,k);}
+
+#ifdef LITE
+void main(){vec2 p=uPx;vec4 s=w(texture(uT,uv))+w(texture(uT,uv+p*vec2(-1.2,1.2)))+w(texture(uT,uv+p*vec2(1.2,1.2)))+w(texture(uT,uv+p*vec2(-1.2,-1.2)))+w(texture(uT,uv+p*vec2(1.2,-1.2)));o=vec4(s.rgb/s.a,1.);}
+#else
 void main(){vec2 p=uPx;vec4 a=w(texture(uT,uv+p*vec2(-2,2))),b=w(texture(uT,uv+p*vec2(0,2))),c=w(texture(uT,uv+p*vec2(2,2))),d=w(texture(uT,uv+p*vec2(-2,0))),e=w(texture(uT,uv)),f=w(texture(uT,uv+p*vec2(2,0))),g=w(texture(uT,uv+p*vec2(-2,-2))),h=w(texture(uT,uv+p*vec2(0,-2))),i=w(texture(uT,uv+p*vec2(2,-2))),j=w(texture(uT,uv+p*vec2(-1,1))),k=w(texture(uT,uv+p*vec2(1,1))),l=w(texture(uT,uv+p*vec2(-1,-1))),m=w(texture(uT,uv+p*vec2(1,-1)));
- vec4 s=e*.125+(a+c+g+i)*.03125+(b+d+f+h)*.0625+(j+k+l+m)*.125;o=vec4(s.rgb/s.a,1.);}`;
+ vec4 s=e*.125+(a+c+g+i)*.03125+(b+d+f+h)*.0625+(j+k+l+m)*.125;o=vec4(s.rgb/s.a,1.);}
+#endif
+`;
 const UP_FS = `in vec2 uv;out vec4 o;uniform sampler2D uT;uniform vec2 uPx;uniform float uK;void main(){vec2 p=uPx;vec3 s=texture(uT,uv).rgb*4.;s+=(texture(uT,uv+p*vec2(-1,0)).rgb+texture(uT,uv+p*vec2(1,0)).rgb+texture(uT,uv+p*vec2(0,-1)).rgb+texture(uT,uv+p*vec2(0,1)).rgb)*2.;s+=texture(uT,uv+p).rgb+texture(uT,uv-p).rgb+texture(uT,uv+p*vec2(1,-1)).rgb+texture(uT,uv+p*vec2(-1,1)).rgb;o=vec4(s/16.*uK,1.);}`;
 
 const FINAL_FS = COM + `in vec2 uv;out vec4 o;uniform sampler2D uT,uB,uDs;uniform vec2 uPx,uRes;uniform vec3 uTint,uLift;uniform float uExp,uBl,uCa,uVig,uSat,uCon,uGrain,uTime,uFade,uFlash,uCrt,uSharp,uWob;uniform vec3 uFlashC;
@@ -485,7 +532,8 @@ const QUALITY = {
   ultra: { scale: 1, fog: 28, shadow: 3072, ao: 1, det: 1024, fire: 2048 },
   high: { scale: 0.9, fog: 18, shadow: 2048, ao: 1, det: 1024, fire: 2048 },
   medium: { scale: 0.72, fog: 12, shadow: 1536, ao: 1, det: 512, fire: 1024, sky: 1024 },
-  low: { scale: 0.55, fog: 8, shadow: 1024, ao: 0, det: 512, fire: 1024, sky: 1024 },
+  low: { scale: 0.55, fog: 8, shadow: 1024, ao: 0, det: 512, fire: 1024 },
+  lite: { scale: 0.6, fog: 4, shadow: 1024, ao: 0, det: 256, fire: 1024, lite: 1, cap: 1440000 }, // small and old graphics cards, such as a GeForce GT 730
 };
 
 class Renderer {
@@ -493,15 +541,15 @@ class Renderer {
     this.canvas = canvas; this.q = Object.assign({}, QUALITY[quality]); this.quality = quality; this.meshes = {}; this.lists = new Map(); this.frame = 0; this.stats = { gpu: 0 };
     this.fxA = [new Float32Array(FXN * 4096), new Float32Array(FXN * 2048), new Float32Array(FXN * 4096)]; this.fxN = [0, 0, 0]; this.lA = new Float32Array(8 * 256); this.lN = 0; this.dA = new Float32Array(8 * 64); this.dN = 0;
     this.V = m4(); this.P = m4(); this.PJ = m4(); this.VP = m4(); this.VPn = m4(); this.PVP = m4(); this.IVP = m4(); this.IVPn = m4(); this.SV = m4(); this.SP = m4(); this.SVP = m4(); this.reset = true; this.dyn = 1;
-    const P = this.p = {};
+    const P = this.p = {}, LT = this.q.lite ? '#define LITE\n' : '';
     P.detH = new Program('detailH', G.DETAIL_H); P.detN = new Program('detailN', G.DETAIL_N); P.env = new Program('env', G.ENV); P.fire = new Program('fire', G.FIRE); P.planet = new Program('planet', G.PLANET); P.neb = new Program('nebula', G.NEBULA); P.noise = new Program('noise', G.NOISETEX);
-    P.gbuf = new Program('gbuffer', S.GBUF_FS, S.GBUF_VS); P.shadow = new Program('shadow', S.SHADOW_FS, S.SHADOW_VS); P.ao = new Program('ao', S.AO_FS); P.aob = new Program('aoblur', S.AOBLUR_FS); P.fog = new Program('fog', S.FOG_FS, undefined, `#define STEPS ${this.q.fog}\n`); P.fogup = new Program('fogup', S.FOGUP_FS);
-    P.light = new Program('light', S.LIGHT_FS); P.pl = new Program('points', S.PL_FS, S.PL_VS); P.taa = new Program('taa', S.TAA_FS); P.fx = new Program('fx', S.FX_FS, S.FX_VS); P.dist = new Program('distort', S.DIST_FS, S.DIST_VS); P.down = new Program('down', S.DOWN_FS); P.up = new Program('up', S.UP_FS); P.final = new Program('final', S.FINAL_FS); P.copy = new Program('copy', S.COPY_FS); P.cau = new Program('caustic', S.CAUSTIC_FS);
+    P.gbuf = new Program('gbuffer', S.GBUF_FS, S.GBUF_VS); P.shadow = new Program('shadow', S.SHADOW_FS, S.SHADOW_VS, LT); P.ao = new Program('ao', S.AO_FS); P.aob = new Program('aoblur', S.AOBLUR_FS); P.fog = new Program('fog', S.FOG_FS, undefined, LT + `#define STEPS ${this.q.fog}\n`); P.fogup = new Program('fogup', S.FOGUP_FS, undefined, LT);
+    P.light = new Program('light', S.LIGHT_FS, undefined, LT); P.pl = new Program('points', S.PL_FS, S.PL_VS); P.taa = new Program('taa', S.TAA_FS, undefined, LT); P.fx = new Program('fx', S.FX_FS, S.FX_VS); P.dist = new Program('distort', S.DIST_FS, S.DIST_VS); P.down = new Program('down', S.DOWN_FS, undefined, LT); P.up = new Program('up', S.UP_FS); P.final = new Program('final', S.FINAL_FS); P.copy = new Program('copy', S.COPY_FS); P.cau = new Program('caustic', S.CAUSTIC_FS);
   }
-  async init(assets, tick = () => { }) {
+  async init(assets, tick = () => { }) { const alive = () => { if (caps.lost || gl.isContextLost()) throw new Error('graphics lost'); };
     this.loadMeshes(assets); await tick(0.15);
     for (let i = 0; i < programs.length; i++) { let n = 0; while (!programs[i].done() && n++ < 2000) await tick(0.15 + 0.45 * i / programs.length, true); programs[i].finish(); }
-    await tick(0.6); gl.disable(gl.DITHER); this.makeTextures(); await tick(0.9); this.makeBuffers(); this.setShadow(this.q.shadow);
+    await tick(0.6); alive(); gl.disable(gl.DITHER); await this.makeTextures(async () => { gl.flush(); alive(); await tick(0.75); }); await tick(0.9); alive(); this.makeBuffers(); this.setShadow(this.q.shadow);
   }
   // ---------------------------------------------------------------- resources
   loadMeshes(list) {
@@ -523,14 +571,16 @@ class Renderer {
     const mk = (attrs) => { const v = gl.createVertexArray(), b = gl.createBuffer(); gl.bindVertexArray(v); gl.bindBuffer(gl.ARRAY_BUFFER, b); for (let i = 0; i < attrs; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, attrs * 16, i * 16); gl.vertexAttribDivisor(i, 1); } gl.bindVertexArray(null); return { v, b }; };
     this.fxV = mk(4); this.lV = mk(2); this.dV = mk(2);
   }
-  makeTextures() {
+  async makeTextures(rest = async () => { }) { // the browser gets a breath between the heavy pictures, so the graphics driver never waits too long on one
+
+    const strips = async (pr, t, u, o) => { const f = fbo([t], null, o), n = this.q.lite ? 16 : 4, s = t.h / n; for (let i = 0; i < n; i++) { target(f); gl.enable(gl.SCISSOR_TEST); gl.scissor(0, i * s, t.w, s); pr.use(u); tri(); gl.disable(gl.SCISSOR_TEST); await rest(); } freeFbo(f); };
     const { det, fire } = this.q, p = this.p, mip = s => floor(Math.log2(s)) + 1, one = (pr, t, u, o) => { const f = fbo([t], null, o); target(f); pr.use(u); tri(); freeFbo(f); }; blend(null); gl.disable(gl.DEPTH_TEST);
     this.det = tex(det, det, 'rgba8', { layers: 8, mips: mip(det), wrap: 'repeat', filter: 'mip', aniso: 4 }); const H = tex(det, det, 'rgba16f', { wrap: 'repeat' });
-    for (let l = 0; l < 8; l++) { one(p.detH, H, { uL: l }); one(p.detN, this.det, { uH: H, uL: l, uN: det }, { layer: l }); } gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.det.t); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); freeTex(H);
+    for (let l = 0; l < 8; l++) { one(p.detH, H, { uL: l }); one(p.detN, this.det, { uH: H, uL: l, uN: det }, { layer: l }); if (l % 2) await rest(); } gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.det.t); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); freeTex(H);
     this.envT = tex(256, 256, 'rgba16f', { mips: 7, filter: 'mip' }); for (let m = 0; m < 7; m++) one(p.env, this.envT, { uR: m / 6 }, { mip: m });
-    this.fire = tex(fire, fire, 'rgba8', { layers: 2 }); for (let l = 0; l < 2; l++) one(p.fire, this.fire, { uSeed: l + 1 }, { layer: l });
-    const sky = this.q.sky || 2048, sm = Math.log2(sky) + 1; this.planet = tex(sky, sky, 'rgba8', { mips: sm, wrap: 'repeat', filter: 'mip', aniso: 4 }); one(p.planet, this.planet, {}); gl.bindTexture(gl.TEXTURE_2D, this.planet.t); gl.generateMipmap(gl.TEXTURE_2D);
-    this.neb = tex(sky, sky, 'rgba16f', { mips: sm, wrap: 'repeat', filter: 'mip' }); one(p.neb, this.neb, {}); gl.bindTexture(gl.TEXTURE_2D, this.neb.t); gl.generateMipmap(gl.TEXTURE_2D);
+    this.fire = tex(fire, fire, 'rgba8', { layers: 2 }); for (let l = 0; l < 2; l++) { await strips(p.fire, this.fire, { uSeed: l + 1 }, { layer: l }); }
+    const sky = this.q.lite ? 256 : 1024, sm = Math.log2(sky) + 1; this.planet = tex(sky, sky, 'rgba8', { mips: sm, wrap: 'repeat', filter: 'mip', aniso: 4 }); await strips(p.planet, this.planet, {}); gl.bindTexture(gl.TEXTURE_2D, this.planet.t); gl.generateMipmap(gl.TEXTURE_2D);
+    this.neb = tex(sky, sky, 'rgba16f', { mips: sm, wrap: 'repeat', filter: 'mip' }); await strips(p.neb, this.neb, {}); gl.bindTexture(gl.TEXTURE_2D, this.neb.t); gl.generateMipmap(gl.TEXTURE_2D);
     this.noise = tex(512, 512, 'rgba8', { mips: 10, wrap: 'repeat', filter: 'mip' }); one(p.noise, this.noise, {}); gl.bindTexture(gl.TEXTURE_2D, this.noise.t); gl.generateMipmap(gl.TEXTURE_2D);
     this.cau = tex(512, 512, 'rgba16f', { mips: 10, wrap: 'repeat', filter: 'mip' }); this.cauF = fbo([this.cau]);
   }
@@ -540,7 +590,7 @@ class Renderer {
     if (this.T) { for (const k in this.T) freeTex(this.T[k]); for (const k in this.F) freeFbo(this.F[k]); for (const b of this.bl) { freeTex(b.t); freeFbo(b.f); } } const hw = (w + 1) >> 1, hh = (h + 1) >> 1;
     const T = this.T = { g0: tex(w, h, 'rgba8', { filter: 'nearest' }), g1: tex(w, h, 'rgba16f', { filter: 'nearest' }), g2: tex(w, h, 'r11g11b10', { filter: 'nearest' }), vel: tex(w, h, 'rg16f', { filter: 'nearest' }), d: tex(w, h, 'd32', { filter: 'nearest' }), ao0: tex(hw, hh, 'rg16f'), ao1: tex(hw, hh, 'rg16f'), fog: tex(hw, hh, 'rgba16f'), lit: tex(w, h, 'rgba16f'), h0: tex(w, h, 'rgba16f'), h1: tex(w, h, 'rgba16f'), hdr: tex(w, h, 'rgba16f'), ds: tex(hw, hh, 'rg16f') };
     this.F = { g: fbo([T.g0, T.g1, T.g2, T.vel], T.d), ao0: fbo([T.ao0]), ao1: fbo([T.ao1]), fog: fbo([T.fog]), lit: fbo([T.lit]), h0: fbo([T.h0]), h1: fbo([T.h1]), hdr: fbo([T.hdr]), ds: fbo([T.ds]) };
-    this.bl = []; let bw = hw, bh = hh; for (let i = 0; i < 7 && min(bw, bh) > 4; i++) { const t = tex(bw, bh, 'rgba16f'); this.bl.push({ t, f: fbo([t]), w: bw, h: bh }); bw = (bw + 1) >> 1; bh = (bh + 1) >> 1; } this.reset = true;
+    this.bl = []; let bw = hw, bh = hh; for (let i = 0; i < (this.q.lite ? 5 : 7) && min(bw, bh) > 4; i++) { const t = tex(bw, bh, 'rgba16f'); this.bl.push({ t, f: fbo([t]), w: bw, h: bh }); bw = (bw + 1) >> 1; bh = (bh + 1) >> 1; } this.reset = true;
   }
   // ---------------------------------------------------------------- submission
   begin() { for (const k in this.meshes) this.meshes[k].n = 0; this.fxN[0] = this.fxN[1] = this.fxN[2] = 0; this.lN = 0; this.dN = 0; }
@@ -553,7 +603,7 @@ class Renderer {
     let A = this.fxA[layer], i = this.fxN[layer]++ * FXN; if (i + FXN > A.length) { const n = new Float32Array(A.length * 2); n.set(A); A = this.fxA[layer] = n; }
     A[i] = x; A[i + 1] = y; A[i + 2] = z; A[i + 3] = type; A[i + 4] = hw; A[i + 5] = hh; A[i + 6] = rot; A[i + 7] = age; A[i + 8] = r; A[i + 9] = g; A[i + 10] = b; A[i + 11] = a; A[i + 12] = seed; A[i + 13] = p1; A[i + 14] = p2; A[i + 15] = soft;
   }
-  light(x, y, z, rad, r, g, b, air = 1) { if (this.lN >= 256) return; const i = this.lN++ * 8, A = this.lA; A[i] = x; A[i + 1] = y; A[i + 2] = z; A[i + 3] = rad; A[i + 4] = r; A[i + 5] = g; A[i + 6] = b; A[i + 7] = air; }
+  light(x, y, z, rad, r, g, b, air = 1) { if (this.lN >= 256 || this.q.lite && this.lN >= 72) return; if (this.q.lite) rad *= .8; const i = this.lN++ * 8, A = this.lA; A[i] = x; A[i + 1] = y; A[i + 2] = z; A[i + 3] = rad; A[i + 4] = r; A[i + 5] = g; A[i + 6] = b; A[i + 7] = air; }
   distort(x, y, z, rad, k, type = 0, seed = 0) { if (this.dN >= 64) return; const i = this.dN++ * 8, A = this.dA; A[i] = x; A[i + 1] = y; A[i + 2] = z; A[i + 3] = rad; A[i + 4] = k; A[i + 5] = type; A[i + 6] = seed; A[i + 7] = 0; }
   // ---------------------------------------------------------------- frame
   drawMeshes(pr, shadow) {
@@ -573,8 +623,10 @@ class Renderer {
     const sea = E.sea || [0, 0, .1, 0], sp = E.spot, water = { uCau: this.cau, uSea: sea, uSpP: sp ? sp.p : [0, 0, 0, 1], uSpD: sp ? sp.d : [1, 0, 0, .9], uSpC: sp ? sp.c : [0, 0, 0, 0] }; if (sea[0] > 0 || sea[1] > 0) { gl.disable(gl.DEPTH_TEST); blend(null); target(this.cauF); p.cau.use({ uTime: time }); tri(); gl.bindTexture(gl.TEXTURE_2D, this.cau.t); gl.generateMipmap(gl.TEXTURE_2D); }
     // shadow map, snapped to texels
     const L = E.L, c = E.focus || [cam.at[0], cam.at[1], -8], hx = E.shX || 34, hy = E.shY || 24, hz = E.shZ || 15; lookAt(this.SV, [c[0] + L[0] * 80, c[1] + L[1] * 80, c[2] + L[2] * 80], c, [0, 1, 0.01]); let r = 0, u = 0, z0 = 1e9, z1 = -1e9; const s = this.SV; for (let i = 0; i < 8; i++) { const x = (i & 1 ? hx : -hx), y = (i & 2 ? hy : -hy), z = (i & 4 ? hz : -hz); r = max(r, Math.abs(s[0] * x + s[4] * y + s[8] * z)); u = max(u, Math.abs(s[1] * x + s[5] * y + s[9] * z)); const d = s[2] * x + s[6] * y + s[10] * z; z0 = min(z0, d); z1 = max(z1, d); }
+    if (!this.q.lite || this.reset || cam.cut || !(fr & 1)) { // small cards redraw the shadows every other frame
     const tx = 2 * r / this.shN, ty = 2 * u / this.shN, ox = s[0] * c[0] + s[4] * c[1] + s[8] * c[2], oy = s[1] * c[0] + s[5] * c[1] + s[9] * c[2], sx = ox - Math.round(ox / tx) * tx, sy = oy - Math.round(oy / ty) * ty; ortho(this.SP, -r - sx, r - sx, -u - sy, u - sy, 80 - z1 - 6, 80 - z0 + 2); mul4(this.SVP, this.SP, this.SV);
     target(this.shF); gl.depthMask(true); gl.clearDepth(1); gl.clear(gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); blend(null); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.6, 3); gl.disable(gl.CULL_FACE); p.shadow.use({ uVP: this.SVP, uTime: time }); this.drawMeshes(p.shadow, true); gl.disable(gl.POLYGON_OFFSET_FILL);
+    }
     // g-buffer
     target(F.g); gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]); gl.clearBufferfv(gl.COLOR, 1, [0, 0, 1, 0]); gl.clearBufferfv(gl.COLOR, 2, [0, 0, 0, 0]); gl.clearBufferfv(gl.COLOR, 3, [0, 0, 0, 0]); gl.clearBufferfv(gl.DEPTH, 0, [1]); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
     p.gbuf.use({ uVP: this.VP, uVPn: this.VPn, uPVP: this.PVP, uTime: time, uDet: this.det, uNoise: this.noise, uCam: cam.eye }); this.drawMeshes(p.gbuf, false); gl.disable(gl.CULL_FACE); gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
@@ -599,6 +651,11 @@ class Renderer {
     // grade and output
     blend(null); target(null, this.W, this.H); p.final.use({ uT: T.hdr, uB: this.bl[0].t, uDs: T.ds, uPx: px, uRes: [this.W, this.H], uTint: E.tint || [1, 1, 1], uLift: E.lift || [0, 0, 0], uExp: E.exp ?? 1, uBl: (E.bloom ?? 0.10) / 3, uCa: E.ca ?? 1, uVig: E.vig ?? 0.45, uSat: E.sat ?? 1.08, uCon: E.con ?? 1.06, uGrain: E.grain ?? 0.022, uTime: time, uFade: E.fade ?? 1, uFlash: E.flash || 0, uFlashC: E.flashC || [1, 1, 1], uCrt: E.crt ? 1 : 0, uSharp: E.sharp ?? 0.55, uWob: E.wob || 0 }); tri();
     this.PVP.set(this.VPn); this.timerEnd(tq);
+  }
+  // Is there a picture at all? Reads one line of the screen without making the graphics card wait; the answer comes a few frames later.
+  look() {
+    if (this.pk) { const k = this.pk, s = gl.clientWaitSync(k.s, 0, 0); if (s === gl.TIMEOUT_EXPIRED) return null; gl.deleteSync(k.s); this.pk = null; const a = new Uint8Array(k.n * 4); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, k.b); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, a); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); gl.deleteBuffer(k.b); let m = 0; for (let i = 0; i < a.length; i++) if ((i & 3) !== 3 && a[i] > m) m = a[i]; return m; }
+    const b = gl.createBuffer(), n = this.W; gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, b); gl.bufferData(gl.PIXEL_PACK_BUFFER, n * 4, gl.STREAM_READ); gl.readPixels(0, this.H >> 1, n, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); this.pk = { b, n, s: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) }; return null;
   }
   timerStart() { const t = caps.timer; if (!t) return null; this.tq = this.tq || []; while (this.tq.length && gl.getQueryParameter(this.tq[0], gl.QUERY_RESULT_AVAILABLE)) { const q = this.tq.shift(); if (!gl.getParameter(t.GPU_DISJOINT_EXT)) { const ms = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6; this.stats.gpu += (ms - this.stats.gpu) * 0.1; this.stats.last = ms; } gl.deleteQuery(q); } if (this.tq.length > 6) return null; const q = gl.createQuery(); gl.beginQuery(t.TIME_ELAPSED_EXT, q); return q; }
   timerEnd(q) { if (q) { gl.endQuery(caps.timer.TIME_ELAPSED_EXT); this.tq.push(q); } }
@@ -1611,7 +1668,7 @@ return {get AudioSys(){return AudioSys}};})();
 // ---- src/main.js
 const m_src_main_js=(()=>{
 // Game shell: loading, title, visits, the counter, menus, saves. Also exposes hooks for automated tests.
-const { caps, canvas }=m_src_gfx_gl_js;
+const { caps, canvas, gl }=m_src_gfx_gl_js;
 const { Renderer, FX, QUALITY }=m_src_gfx_renderer_js;
 const { inflate, unpack }=m_src_gfx_assets_js;
 const { World, DT, THRUST, LEVELS }=m_src_sim_world_js;
@@ -1629,20 +1686,38 @@ const { AudioSys }=m_src_audio_audio_js;
 const { sin, cos, min, max, sat, lerp, floor, smooth, clamp, TAU, PI, abs, trs, easeOut, damp, hypot }=m_src_core_math_js;
 
 const Q = new URLSearchParams(location.search), TEST = Q.has('test'), P0 = 'bloomdebt.', mem = {}; const store = { get(k, d) { if (TEST) return k in mem ? mem[k] : d; try { const v = localStorage.getItem(P0 + k); return v === null ? d : JSON.parse(v); } catch { return d; } }, set(k, v) { if (TEST) { mem[k] = v === null ? null : JSON.parse(JSON.stringify(v)); return; } try { localStorage.setItem(P0 + k, JSON.stringify(v)); } catch { } } };
-const fail = m => { const e = document.getElementById('err'); e.style.display = 'flex'; e.textContent = m; window.__err = m; }; addEventListener('error', e => fail(e.message + '\n' + (e.error && e.error.stack || ''))); addEventListener('unhandledrejection', e => fail(String(e.reason && e.reason.stack || e.reason)));
+const fail = m => { const e = document.getElementById('err'); e.style.display = 'flex'; e.textContent = m; window.__err = m; }; addEventListener('error', e => fail(e.message + '\n' + (e.error && e.error.stack || ''))); addEventListener('unhandledrejection', e => caps.lost || /graphics lost/.test(String(e.reason)) ? lostGfx() : fail(String(e.reason && e.reason.stack || e.reason)));
 const num = (k, d, a, b) => { const v = Number(store.get(k, d)); return Number.isFinite(v) ? clamp(Math.round(v), a, b) : d; };
 const hudC = document.getElementById('hud'), hud = new Hud(hudC), input = new Input(), G = { state: 'load', t: 0, T: 0, hi: num('hi', 0, 0, 1e9), thrust: num('thrust', 1, 0, 2), diff: num('diff', 1, 0, 2), auto: !!store.get('auto', false), crt: !!store.get('crt', false), slow: 1, acc: 0, visit: 0, drag: [0, 0], plays: num('plays', 0, 0, 1e6) };
 let R, S, A, w, kit, level, bot = null, menu = null, sub = null; const slices = {}, counter = new Counter();
 function layout() { // the picture keeps between 4:3 and 2:1; the rest is black
-  let W = innerWidth, H = innerHeight; const d = min(devicePixelRatio || 1, 2); let cw = W, ch = H; if (cw / ch > 2.05) cw = ch * 2.05; if (cw / ch < 1.25) ch = cw / 1.25; const pw = max(2, Math.round(cw * d)), ph = max(2, Math.round(ch * d)); let k = 1; if (pw * ph > 2560 * 1440) k = Math.sqrt(2560 * 1440 / (pw * ph)); for (const c of [canvas, hudC]) { c.style.width = cw + 'px'; c.style.height = ch + 'px'; } if (R) R.resize(Math.round(pw * k), Math.round(ph * k)); hud.resize(pw, ph);
+  let W = innerWidth, H = innerHeight; const d = min(devicePixelRatio || 1, 2); let cw = W, ch = H; if (cw / ch > 2.05) cw = ch * 2.05; if (cw / ch < 1.25) ch = cw / 1.25; const pw = max(2, Math.round(cw * d)), ph = max(2, Math.round(ch * d)); let k = 1; const cap = R && R.q.cap || 2560 * 1440; if (pw * ph > cap) k = Math.sqrt(cap / (pw * ph)); for (const c of [canvas, hudC]) { c.style.width = cw + 'px'; c.style.height = ch + 'px'; } if (R) R.resize(Math.round(pw * k), Math.round(ph * k)); hud.resize(pw, ph);
 }
 const pause0 = () => new Promise(r => { if (TEST || document.hidden) setTimeout(r, 0); else requestAnimationFrame(() => r()); });
 function loadScreen(p, msg) { layout(); const g = hud.g, { W, H, f } = hud; g.fillStyle = '#17241c'; g.fillRect(0, 0, W, H); const pw = 250 * f, ph = 120 * f, x = W / 2 - pw / 2, y = H / 2 - ph / 2; paper(g, x, y, pw, ph, f, { lines: 11 * f, rot: -.015 }); text(g, 'BLOOMDEBT', W / 2, y + 18 * f, 2.6 * f, 'ink', 1); text(g, msg, W / 2, y + 52 * f, f, 'ink2', 1); g.fillStyle = 'rgba(43,36,56,.2)'; g.fillRect(x + 25 * f, y + 74 * f, pw - 50 * f, 9 * f); g.fillStyle = '#c8202c'; g.fillRect(x + 25 * f, y + 74 * f, (pw - 50 * f) * p, 9 * f); if (p > .5) stamp(g, 'PENDING', x + pw * .82, y + ph * .84, 1.2 * f, { t: (p - .5) * 8 }); }
+// The graphics process can crash or be reset, by this game or by another tab. The page starts itself again once; after that it explains.
+let gone = false; function lostGfx() {
+  if (gone) return; gone = true; A && A.pause(true); const K = 'bloomdebt.lost', n = Number(sessionStorage.getItem(K) || 0); sessionStorage.setItem(K, n + 1);
+  if (n < 1 && !TEST) { if (G.q !== 'lite') store.set('q', 'lite'); fail('The graphics stopped. Starting again...\n\nYour round is saved up to the last counter.'); setTimeout(() => location.reload(), 2500); }
+  else fail('The browser has lost its 3D graphics.\n\nClose every browser window, open it again, and come back.\nIt also helps to keep only one 3D game open at a time.\n\nYour round is saved up to the last counter.');
+}
+// If the picture is black when it should not be, start it afresh, then try the simplest graphics, then say so.
+const EYE = { t: 0, dark: 0 }; function watch(dt, lit) {
+  if (caps.lost) return lostGfx(); if (!lit) { EYE.t = 0; return; } EYE.t += dt; if (EYE.t < 1.2 && !R.pk) return; const m = R.look(); if (m === null) return; EYE.t = 0; if (m > 9) { EYE.dark = 0; if (G.T > 90) sessionStorage.removeItem('bloomdebt.lost'); return; }
+  EYE.dark++; console.warn('black picture', EYE.dark, caps.gpu, G.q, gl.getError()); if (EYE.dark === 1) R.reset = true; if (EYE.dark === 2) { R.W = 0; layout(); } if (EYE.dark === 3 && G.q !== 'lite') { G.q = 'low'; gfx(-1); note('GRAPHICS: LOW'); } if (EYE.dark === 6) { gone = true; A.pause(true); fail('The 3D picture stays black on this computer.\n\nGraphics: ' + caps.gpu + '\n\nPlease close every browser window and try again.\nIf it stays black, send a picture of this page.'); }
+}
+// A first guess from the name of the graphics card. Playing corrects it downwards when the card turns out slower.
+function pickQuality(g) {
+  g = String(g); const n = Number((g.match(/(?:GTX|RX|GT|GeForce|MX)\s*(\d{3,4})/i) || [])[1] || 0);
+  if (/SwiftShader|llvmpipe|Basic Render|Mali|PowerVR|Adreno.*[2-5]\d\d|HD Graphics|Radeon (HD|R[4-7])|Quadro (K|M|FX|NVS)|NVS/i.test(g)) return 'lite';
+  if (/RTX/i.test(g)) return 'ultra'; if (/GTX/i.test(g)) return n >= 1060 ? 'high' : n >= 950 && n !== 1050 ? 'medium' : n >= 750 || n === 1050 ? 'low' : 'lite'; if (/NVIDIA|GeForce/i.test(g)) return 'lite';
+  if (/RX/i.test(g)) return n >= 6600 ? 'ultra' : n >= 5500 ? 'high' : 'medium'; if (/Arc.*[AB]\d\d\d/i.test(g)) return 'high'; if (/Intel|Adreno|Radeon/i.test(g)) return 'low'; return 'medium';
+}
 async function boot() {
   if (!caps.ok) return fail(caps.err); loadScreen(.04, 'OPENING THE FILE'); await pause0(); const ms = unpack(await inflate(document.getElementById('assets').textContent)); for (const m of ms) if (m.slice) slices[m.name] = m.slice;
-  const gpu = caps.gpu, auto = /SwiftShader|Basic Render|Mali|Adreno|PowerVR|Intel.*(U?HD Graphics)/i.test(gpu) ? 'low' : /Iris|Intel|Vega|Radeon\(TM\) Graphics|Radeon Graphics|Apple/i.test(gpu) ? 'medium' : 'ultra'; G.q = Q.get('q') || store.get('q', null) || auto; if (!QUALITY[G.q]) G.q = 'ultra'; R = new Renderer({ quality: G.q }); await R.init(ms, async p => { loadScreen(.08 + p * .7, 'WATERING THE PLANTS'); await pause0(); }); layout();
-  let n = 0; if (!TEST || Q.has('icons')) await makeIcons(R, canvas, async () => { n++; loadScreen(.78 + n * .011, 'FILLING THE SHELVES'); await pause0(); }, TEST ? 3 : 6); S = new Scene(R); A = new AudioSys(store); await A.prepare(TEST, async p => { loadScreen(.945 + p * .05, 'TUNING THE BAND'); await pause0(); });
-  addEventListener('resize', layout); addEventListener('pointerdown', () => A.unlock()); addEventListener('keydown', () => A.unlock()); document.addEventListener('visibilitychange', () => { if (document.hidden && G.state === 'play') openPause(); A.sleep(document.hidden); }); canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); fail('The graphics driver was reset.\nReload the page to carry on.'); });
+  const auto = pickQuality(caps.gpu); G.q = Q.get('q') || store.get('q', null) || auto; if (!QUALITY[G.q]) G.q = auto; G.autoQ = !Q.get('q') && !store.get('q', null); R = new Renderer({ quality: G.q }); await R.init(ms, async p => { loadScreen(.08 + p * .7, 'WATERING THE PLANTS'); await pause0(); }); layout();
+  let n = 0; if (!TEST || Q.has('icons')) await makeIcons(R, canvas, async () => { n++; loadScreen(.78 + n * .011, 'FILLING THE SHELVES'); await pause0(); }, 3); S = new Scene(R); A = new AudioSys(store); await A.prepare(TEST, async p => { loadScreen(.945 + p * .05, 'TUNING THE BAND'); await pause0(); });
+  addEventListener('resize', layout); addEventListener('pointerdown', () => A.unlock()); addEventListener('keydown', () => A.unlock()); document.addEventListener('visibilitychange', () => { if (document.hidden && G.state === 'play') openPause(); A.sleep(document.hidden); }); if (caps.lost || gl.isContextLost()) return lostGfx();
   title(); if (!TEST && A.locked) go('gate'); window.__ready = true; if (!TEST) requestAnimationFrame(loop);
 }
 const go = s => { G.state = s; G.t = 0; document.body.style.cursor = s === 'play' || s === 'demo' || s === 'gate' ? 'none' : 'default'; };
@@ -1667,12 +1742,12 @@ const help = () => { const m = new Menu(() => [{ n: 'BACK', on: () => { sub = nu
 function resume() { go('play'); A.pause(false); G.drag = [0, 0]; }
 function setThrust(v) { G.thrust = v; store.set('thrust', v); if (w) w.thrust = v; }
 const note = s => { G.note = s; G.noteT = 1.6; }, crt = () => { G.crt = !G.crt; store.set('crt', G.crt); }, full = () => { const d = document; if (d.fullscreenElement) d.exitFullscreen(); else d.documentElement.requestFullscreen?.().catch(() => { }); };
-function gfx(d = 1) { const L = Object.keys(QUALITY).reverse(), q = L[(L.indexOf(G.q) + d + L.length) % L.length]; store.set('q', q); G.q = q; Object.assign(R.q, { scale: QUALITY[q].scale, ao: QUALITY[q].ao }); if (R.shN !== QUALITY[q].shadow) R.setShadow(QUALITY[q].shadow); R.dyn = 1; layout(); }
+function gfx(d = 1, own = true) { if (own) G.autoQ = false; const L = Object.keys(QUALITY).reverse(), q = L[(L.indexOf(G.q) + d + L.length) % L.length]; store.set('q', q); G.q = q; Object.assign(R.q, { scale: QUALITY[q].scale, ao: QUALITY[q].ao, cap: QUALITY[q].cap }); if (R.shN !== QUALITY[q].shadow) R.setShadow(QUALITY[q].shadow); R.dyn = 1; layout(); }
 function toggles(h) { if (h.speed && G.state === 'play') { setThrust((G.thrust + 1) % 3); A.sfx('blip'); note('SHIP SPEED: ' + THRUST[G.thrust].name); } if (h.mute) { A.toggleMute(); note(A.muted ? 'SOUND OFF' : 'SOUND ON'); } if (h.crt) { crt(); } if (h.full) full(); if (h.gfx) { gfx(); note('GRAPHICS: ' + G.q); } }
 // ---------------------------------------------------------------- one slice of play
 function simulate(I, dt) { let sl = 1; if (!w.p.alive && w.dead < .5) sl = .35; if (w.boss && w.boss.st === 'dying' && w.boss.dieT < .5) sl = .3; G.slow += (sl - G.slow) * min(1, dt * 14); G.acc += min(dt, .1) * G.slow; let n = 0; while (G.acc >= DT && n++ < 7) { const p = w.p, x = p.x, y = p.y; if (input.usedTouch && !bot) { const V = THRUST[w.thrust].v * 1.25; I.x = clamp(G.drag[0] * 9 / V, -1, 1); I.y = clamp(G.drag[1] * 9 / V, -1, 1); } w.step(I); if (input.usedTouch && !bot) { G.drag[0] -= p.x - x; G.drag[1] -= p.y - y; G.drag[0] = clamp(G.drag[0], -6, 6); G.drag[1] = clamp(G.drag[1], -6, 6); } G.acc -= DT; if (w.events.length) handle(w.events); w.events.length = 0; } if (n >= 7) G.acc = 0; }
 function handle(ev) { S.events(w, ev); hud.events(w, ev); if (!w.quiet) A.events(w, ev); for (const e of ev) { if (e.e === 'warning' && !bot) A.music('alarm'); if (e.e === 'bossin' && !bot) A.music(G.visit === 7 ? 'boss2' : 'boss'); if (e.e === 'bossdie' && !bot) A.music(null); if (e.e === 'die') input.rumble(1, 420); if (e.e === 'ouch') input.rumble(.5, 140); if (e.e === 'bossend' || e.e === 'notice') input.rumble(1, 700); } }
-let last = 0; function loop(t) { requestAnimationFrame(loop); const dt = min((t - last) / 1000, .1); last = t; if (dt > 0) frame(dt, input.poll(dt)); adapt(dt); }
+let last = 0; function loop(t) { requestAnimationFrame(loop); const dt = min((t - last) / 1000, .1); last = t; if (gone) return; if (caps.lost) return lostGfx(); if (dt > 0) frame(dt, input.poll(dt)); watch(dt, G.t > 1 && (G.state === 'title' && !(sub && sub.help) || G.state === 'play' && w.p.alive && !w.won || G.state === 'shop' && !counter.done)); adapt(dt); }
 function frame(dt, I) {
   G.t += dt; G.T += dt; const g = hud.g, h = I.hit, { W, H, f } = hud, s1 = f, T = G.T; if (I.any) A.unlock(); toggles(h); hud.clear(); hud.touch = input.usedTouch; hud.pad = input.usedPad === 'pad'; input.zones = []; const env = { crt: G.crt, fade: 1 }, view = o => S.frame(w, G.acc / DT, dt, o);
   if (I.drag) { const k = 18.7 / (hudC.clientHeight || innerHeight) * 1.35; G.drag[0] += I.drag[0] * k; G.drag[1] += I.drag[1] * k; }
@@ -1710,7 +1785,10 @@ const STORY = ['THE LANDLADY PAID. EVERY LEAF OF IT, WITH INTEREST, IN COINS SMA
 function endView(g, W, H, f, s1, dt, env, h, I) { titleEnd(dt, env); const t = G.t, pw = min(W * .9, 330 * f), ph = 272 * f, x = W / 2 - pw / 2, y = lerp(H + 10 * f, H / 2 - ph / 2, easeOut(sat(t * .8 - .8))); paper(g, x, y, pw, ph, f, { lines: 0, holes: true }); text(g, 'OFFICIAL RECEIPT', W / 2, y + 14 * f, 1.6 * f, 'ink', 1); let yy = y + 36 * f, n = max(0, (t - 2.2) * 34); for (const s of STORY) { yy += para(g, s, x + 18 * f, yy, pw - 36 * f, s1, 'ink', 10.5, n) + 6 * f; n -= s.length; if (n < 0) n = 0; } const s = G.stats || {}, L = [['DUES COLLECTED', s.earned | 0], ['TENANTS SERVED', s.kills | 0], ['DENTS', s.hits | 0], ['TIME', floor((s.t || 0) / 60) + ':' + String(floor((s.t || 0) % 60)).padStart(2, '0')], ['SCORE', floor(kit.score) + (G.rec ? ' *' : '')]]; L.forEach((q, i) => { const Y = y + (164 + i * 12.5) * f; text(g, q[0], x + 40 * f, Y, s1, 'ink2'); text(g, String(q[1]), x + pw - 40 * f, Y, s1, 'leaf', 2); }); stamp(g, 'PAID IN FULL', W / 2, y + ph - 25 * f, 1.8 * f, { t: (t - 4) * 4, rot: -.07 }); if (t > 6) { text(g, 'THANK YOU FOR PLAYING. PRESS FIRE.', W / 2, H - 14 * f, s1, 'white', 1, { alpha: .6 + .4 * sin(t * 4) }); if (h.fire || h.ok || I.tap) { saveHi(); title(); } } }
 function titleEnd(dt, env) { G.flew += dt * 3; if (G.flew > 200) G.flew = 20; w.boss = null; w.foes.length = w.bul.length = w.items.length = w.shots.length = 0; w.cam = w.pcam = G.flew; w.p.x = w.p.px = sin(G.T * .4) * 4; w.p.y = w.p.py = 1; w.p.alive = true; w.p.fire = false; w.beam = 0; w.p.inv = 0; S.far = 46; S.frame(w, 1, dt, { env: Object.assign(env, { far: 90, shX: 22, shY: 34, fade: sat(G.t) }), cam: (C, cy, x, y, T) => { C.fov = .9; C.eye = [x + sin(T * .2) * 9, cy - 8, 6]; C.at = [x, cy + 3, 0]; C.up = [0, 0, 1]; } }); S.far = 0; }
 // ---------------------------------------------------------------- keeps the frame rate up by trading internal resolution
-const AD = { n: 0, slow: 0 }; function adapt(dt) { if (document.hidden || dt > .09 || G.state === 'load') return; const tm = !!caps.timer; AD.avg = (AD.avg ?? dt * 1000) + (dt * 1000 - (AD.avg ?? dt * 1000)) * .05; AD.n++; if (AD.n % 45) return; const tgt = 1000 / 60, gpu = tm ? R.stats.gpu : AD.avg > 19.5 ? 99 : 14; if (gpu > tgt * .93 && R.dyn > .5) { R.dyn = max(.5, R.dyn * .9); layout(); AD.slow = 6; } else if (gpu > 0 && gpu < tgt * .60 && R.dyn < 1 && --AD.slow < 0) { R.dyn = min(1, R.dyn * 1.06); layout(); AD.slow = 4; } }
+const AD = { n: 0, slow: 0 }; function adapt(dt) { if (document.hidden || G.state === 'load') return; const ms = dt * 1000; AD.avg = (AD.avg ?? ms) + (ms - (AD.avg ?? ms)) * .06; AD.n++; AD.s = (AD.s || 0) + dt; if (AD.s < .7) return; AD.s = 0;
+  const tgt = 1000 / 60, gpu = AD.avg > 32 ? 99 : caps.timer && R.stats.gpu > 0 ? R.stats.gpu : AD.avg > 19.5 ? 99 : 14;
+  if (gpu > tgt * .93) { AD.slow = 6; if (R.dyn > .6) { R.dyn = max(.6, R.dyn * (gpu > 30 ? .8 : .9)); AD.low = 0; layout(); } else if (G.autoQ && G.q !== 'lite' && ++AD.low > 3) { AD.low = 0; gfx(-1, false); } }
+  else { AD.low = 0; if (gpu < tgt * .60 && R.dyn < 1 && --AD.slow < 0) { R.dyn = min(1, R.dyn * 1.08); layout(); AD.slow = 4; } } }
 // ---------------------------------------------------------------- hooks for the test tools
 let tb = null; const NI = () => ({ x: 0, y: 0, hit: {}, any: false });
 window.KX = {
@@ -1722,7 +1800,7 @@ window.KX = {
 };
 boot();
 
-return {};})();
+return {get pickQuality(){return pickQuality}};})();
 </script>
 </body>
 </html>
