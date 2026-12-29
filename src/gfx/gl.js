@@ -11,6 +11,8 @@ else if (!gl.getExtension('EXT_color_buffer_float')) { caps.ok = false; caps.err
 else {
   gl.getExtension('OES_texture_float_linear'); gl.getExtension('EXT_float_blend');
   caps.aniso = gl.getExtension('EXT_texture_filter_anisotropic'); caps.timer = gl.getExtension('EXT_disjoint_timer_query_webgl2'); caps.par = gl.getExtension('KHR_parallel_shader_compile');
+  // Windows browsers draw flat values with a slow extra stage unless the first corner of a triangle is allowed to supply them
+  const pv = gl.getExtension('WEBGL_provoking_vertex'); if (pv && !/[?&]nopv/.test(Q)) pv.provokingVertexWEBGL(pv.FIRST_VERTEX_CONVENTION_WEBGL); caps.pv = !!pv;
   const d = gl.getExtension('WEBGL_debug_renderer_info'); caps.gpu = d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : 'unknown';
 }
 const HEAD = '#version 300 es\nprecision highp float;precision highp int;precision highp sampler2D;precision highp sampler2DArray;precision highp sampler2DShadow;\n';

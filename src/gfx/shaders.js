@@ -28,10 +28,18 @@ layout(location=0) out vec4 o0;layout(location=1) out vec4 o1;layout(location=2)
 uniform sampler2DArray uDet;uniform sampler2D uNoise;uniform float uTime,uClip;uniform vec3 uCam;
 vec4 tri(vec3 p,vec3 b,float l,out vec3 dn){vec4 x=texture(uDet,vec3(p.yz,l)),y=texture(uDet,vec3(p.zx,l)),z=texture(uDet,vec3(p.xy,l));
  vec2 a=x.xy*2.-1.,c=y.xy*2.-1.,d=z.xy*2.-1.;dn=vec3(0.,a)*b.x+vec3(c.y,0.,c.x)*b.y+vec3(d,0.)*b.z;return x*b.x+y*b.y+z*b.z;}
+// small cards look at one side instead of three
+vec4 one(vec3 p,vec3 b,float l,out vec3 dn){bool X=b.x>b.y&&b.x>b.z,Y=!X&&b.y>b.z;vec2 u=X?p.yz:Y?p.zx:p.xy;vec4 t=texture(uDet,vec3(u,l));vec2 a=t.xy*2.-1.;dn=X?vec3(0.,a):Y?vec3(a.y,0.,a.x):vec3(a,0.);return t;}
 void main(){
  if(vI.x<-.5){float a=-vI.x-1.;if(ign(gl_FragCoord.xy)>a)discard;}
  vec3 no=normalize(vNo),b=pow(abs(no),vec3(5.));b/=b.x+b.y+b.z;float L=float(vLK.x);int K=vLK.y;
- vec3 d1,d2,d3;float L2=vLK.x<2?5.:vLK.x==7?5.:L;vec4 t=tri(vP,b,L,d1),t2=tri(vP*3.37+.37,b,L2,d2);vec4 g=tri(vP*.31+.7,b,5.,d3);
+ vec3 d1,d2,d3;float L2=vLK.x<2?5.:vLK.x==7?5.:L;
+#ifdef LITE
+ vec4 t=one(vP,b,L,d1),t2=t,g=one(vP*.31+.7,b,5.,d3);d2=d1;
+#else
+ vec4 t=tri(vP,b,L,d1),t2=tri(vP*3.37+.37,b,L2,d2);vec4 g=tri(vP*.31+.7,b,5.,d3);
+#endif
+ 
  float cav=t.z*.72+t2.z*.28;float ks=K==2?0.:K==6?.06:1.;no=normalize(no+(d1*1.15+d2*.45)*ks);
  vec3 N=normalize(vec3(dot(vR0,no),dot(vR1,no),dot(vR2,no)));if(!gl_FrontFacing)N=-N;
  vec3 c=vCol.rgb*vCol.rgb;float m=vPar.x,r=vPar.y,e=vPar.z*vPar.z*16.,ao=vCol.a;

@@ -1,0 +1,6 @@
+// Two frames in a row of a still scene must look the same (a pass that is skipped every other frame must not change anything else). node tools/steady.mjs [quality]
+import { open } from './shot.mjs';
+const q = process.argv[2] || 'lite', g = await open({ w: 480, h: 270, query: 'test=1&q=' + q });
+const r = JSON.parse(await g.eval(`(()=>{KX.visit(6,{cam:120,god:1});KX.run(3);KX.play(.5,20);const c=document.getElementById('view'),k=document.createElement('canvas');k.width=120;k.height=68;const x=k.getContext('2d',{willReadFrequently:true}),F=[];for(let i=0;i<4;i++){KX.frame(1e-4);x.drawImage(c,0,0,120,68);F.push(x.getImageData(0,0,120,68).data);}const D=[];for(let i=1;i<4;i++){let s=0;for(let j=0;j<F[0].length;j++)s+=Math.abs(F[i][j]-F[i-1][j]);D.push(+(s/(120*68*3)).toFixed(2));}
+const gl=c.getContext('webgl2'),R=KX.R,Z=[];for(let i=0;i<2;i++){KX.frame(1e-4);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,R.F.g.f);gl.readBuffer(gl.COLOR_ATTACHMENT0);const a=new Uint8Array(R.w*R.h*4);gl.readPixels(0,0,R.w,R.h,gl.RGBA,gl.UNSIGNED_BYTE,a);Z.push(a);}let n=0;for(let j=0;j<Z[0].length;j+=4)if(Math.abs(Z[0][j]-Z[1][j])>40)n++;return JSON.stringify({D,surface:+(n/(R.w*R.h)).toFixed(3)})})()`));
+const ok = Math.max(...r.D) < 4 && r.surface < .12; console.log(ok ? 'steady' : 'FAIL not steady', q, JSON.stringify(r)); g.close(); setTimeout(() => process.exit(ok ? 0 : 1), 300);
