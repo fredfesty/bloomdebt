@@ -1,0 +1,43 @@
+// Playback: renders music and effects with the synth (in a worker when possible) and plays them through WebAudio.
+import { createSynth } from './synth.js';
+import { clamp } from '../core/math.js';
+const RATE = 32000, FXR = 32000, MUSIC = ['title', 'house0', 'shop', 'alarm', 'boss', 'win', 'over', 'house1', 'house2', 'house3', 'boss2'], ONCE = ['win', 'over'];
+//            gain  gap(s) pitch spread
+const MIX = { shot: [.13, .06, .04], ring: [.10, .1, .06], dart: [.20, .1, .1], stamp: [.42, .1, .05], hit: [.15, .045, .2], clink: [.16, .05, .15], wall: [.07, .06, .3], boomS: [.30, .03, .18], boomM: [.46, .05, .12], boomL: [.80, .1, .06], coin: [.20, .035, .03], writ: [.42, 0, .02], item: [.48, 0, 0], fire: [.13, .05, .12], ouch: [.55, .05, .06], scrape: [.26, .12, .15], die: [.85, 0, 0], spawn: [.4, 0, 0], notice: [1.0, 0, 0], brolly: [.5, 0, .03], thud: [.55, .06, .1], roar: [.75, .3, .06], lunge: [.45, .1, .1], roll: [.45, .1, .08], sing: [.42, 0, 0], snip: [.16, .05, .12], bossdie: [.85, 0, 0], bossend: [1.0, 0, 0], behind: [.4, .5, 0], burst: [.5, .05, .1], blip: [.22, 0, 0], ok: [.35, 0, 0], no: [.35, 0, 0], stamp2: [.75, 0, .04], till: [.55, 0, 0], bell: [.5, 0, 0] };
+export class AudioSys {
+  constructor(store) { this.store = store; this.muted = store.get('mute', false); this.fx = {}; this.songs = {}; this.last = {}; this.cur = null; this.want = null; this.ctx = null; this.vol = { music: this.level('vm', 6), fx: this.level('vf', 8) }; }
+  level(k, d) { const v = Number(this.store.get(k, d)); return Number.isFinite(v) ? clamp(Math.round(v), 0, 10) : d; }
+  setVol(k, v) { this.vol[k] = v; this.store.set(k === 'music' ? 'vm' : 'vf', v); if (this.off || !this.ctx) return; this.mus.gain.setTargetAtTime(this.mg(), this.ctx.currentTime, .03); this.sfxB.gain.setTargetAtTime(this.fg(), this.ctx.currentTime, .03); }
+  mg() { return .62 * (this.vol.music / 10) ** 1.02 * (this.paused ? .55 : 1); } fg() { return 1.18 * (this.vol.fx / 10) ** 1.02; }
+  async prepare(test, tick) {
+    if (test && !/[?&]sound/.test(location.search)) { this.off = true; return; } const AC = window.AudioContext || window.webkitAudioContext; if (!AC) { this.off = true; return; }
+    try { this.ctx = new AC({ latencyHint: 'interactive' }); } catch { this.off = true; return; } const c = this.ctx; this.master = c.createGain(); this.master.gain.value = this.muted ? 0 : .9; this.comp = c.createDynamicsCompressor(); this.comp.threshold.value = -11; this.comp.knee.value = 10; this.comp.ratio.value = 5; this.comp.attack.value = .003; this.comp.release.value = .16; this.mus = c.createGain(); this.mus.gain.value = this.mg(); this.sfxB = c.createGain(); this.sfxB.gain.value = this.fg(); this.duck = c.createGain(); this.lp = c.createBiquadFilter(); this.lp.type = 'lowpass'; this.lp.frequency.value = 18000; this.mus.connect(this.duck); this.duck.connect(this.lp); this.lp.connect(this.comp); this.wet = c.createBiquadFilter(); this.wet.type = 'lowpass'; this.wet.frequency.value = 19000; this.ech = c.createDelay(.5); this.ech.delayTime.value = .17; this.echG = c.createGain(); this.echG.gain.value = 0; this.sfxB.connect(this.wet); this.wet.connect(this.comp); this.wet.connect(this.ech); this.ech.connect(this.echG); this.echG.connect(this.comp); this.echG.connect(this.ech); this.comp.connect(this.master); this.master.connect(c.destination);
+    const names = Object.keys(createSynth(FXR).fx), put = (k, L, R, sr, loop) => { const b = c.createBuffer(R ? 2 : 1, L.length, sr); b.copyToChannel(L, 0); if (R) b.copyToChannel(R, 1); if (loop) { this.songs[k] = { b, loop }; if (this.want === k) this.play(k); } else this.fx[k] = b; };
+    this.put = put; let done; const fxDone = new Promise(r => { done = r; }); let nfx = 0; const onmsg = m => { put(m.k, m.L, m.R, m.sr, m.loop); if (!m.loop) { nfx++; if (nfx === names.length) done(); } };
+    let worker = null; try { const src = `const createSynth=${createSynth.toString()};const S=createSynth(${RATE});onmessage=e=>{for(const k of e.data.fx){const L=S.sfx(k);postMessage({k,L,sr:${RATE}},[L.buffer]);}for(const k of e.data.music){const r=S.song(k);postMessage({k,L:r.L,R:r.R,sr:r.sr,loop:r.loop},[r.L.buffer,r.R.buffer]);}postMessage({end:1});close();};`; worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))); } catch { worker = null; }
+    const local = async () => { const S = createSynth(RATE); for (const k of names) { if (this.fx[k]) continue; onmsg({ k, L: S.sfx(k), sr: RATE }); await tick(nfx / names.length); } (async () => { for (const k of MUSIC) { if (this.songs[k]) continue; await new Promise(r => setTimeout(r, 30)); const r = S.song(k); onmsg({ k, L: r.L, R: r.R, sr: r.sr, loop: r.loop }); } })(); };
+    if (worker) { let dead = false; worker.onmessage = e => { if (!e.data.end) onmsg(e.data); }; worker.onerror = e => { e.preventDefault?.(); if (!dead) { dead = true; local(); } }; worker.postMessage({ fx: names, music: MUSIC }); } else await local();
+    const t0 = performance.now(); while (nfx < names.length && performance.now() - t0 < 9000) { await tick(nfx / names.length); await Promise.race([fxDone, new Promise(r => setTimeout(r, 25))]); }
+  }
+  get locked() { return !this.off && this.ctx && this.ctx.state !== 'running'; }
+  unlock() { if (this.off || !this.ctx) return; if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => { }); }
+  sleep(h) { if (this.off || !this.ctx) return; if (h) this.ctx.suspend().catch(() => { }); else this.ctx.resume().catch(() => { }); }
+  toggleMute() { this.muted = !this.muted; this.store.set('mute', this.muted); if (this.master) this.master.gain.setTargetAtTime(this.muted ? 0 : .9, this.ctx.currentTime, .02); }
+  pause(p) { if (this.off) return; this.paused = p; this.lp.frequency.setTargetAtTime(p ? 500 : 18000, this.ctx.currentTime, .06); this.mus.gain.setTargetAtTime(this.mg(), this.ctx.currentTime, .06); }
+  // k: song name or null; keeps playing if it is already the current one
+  music(k, fade = .35) { if (this.want === k) return; this.want = k; if (this.off) return; if (this.cur) { const { s, g } = this.cur, t = this.ctx.currentTime; g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); g.gain.linearRampToValueAtTime(0, t + fade); s.stop(t + fade + .05); this.cur = null; } if (k && this.songs[k]) this.play(k); }
+  play(k) { const { b, loop } = this.songs[k], c = this.ctx, s = c.createBufferSource(), g = c.createGain(); s.buffer = b; if (loop[1] - loop[0] > .5 && !ONCE.includes(k)) { s.loop = true; s.loopStart = loop[0]; s.loopEnd = loop[1]; } g.gain.value = 1; s.connect(g); g.connect(this.mus); s.start(); this.cur = { k, s, g }; }
+  tempo(r) { if (this.cur) this.cur.s.playbackRate.setTargetAtTime(r, this.ctx.currentTime, .4); }
+  sfx(k, { pan = 0, vol = 1, rate = 1, base = k } = {}) { if (this.off || this.ctx.state !== 'running') return null; const b = this.fx[k]; if (!b) return null; const m = MIX[base] || [.4, 0, 0], t = this.ctx.currentTime; if (m[1] && t - (this.last[base] || -1) < m[1]) return null; this.last[base] = t; const c = this.ctx, s = c.createBufferSource(), g = c.createGain(), p = c.createStereoPanner(); s.buffer = b; s.playbackRate.value = rate * (1 + (Math.random() * 2 - 1) * m[2]); g.gain.value = m[0] * vol; p.pan.value = clamp(pan, -.85, .85); s.connect(g); g.connect(p); p.connect(this.sfxB); s.start(); return { s, g }; }
+  dip(a, t) { const c = this.ctx.currentTime, g = this.duck.gain; g.cancelScheduledValues(c); g.setTargetAtTime(a, c, .02); g.setTargetAtTime(1, c + t, .35); }
+  events(w, ev) {
+    if (this.off) return; for (const e of ev) {
+      const q = (k, o = {}) => this.sfx(k, Object.assign({ pan: e.x / 19 }, o)); switch (e.e) {
+        case 'boom': { const s = e.a, r = Math.random(); if (s > 1.7) { q('boomL'); this.dip(.6, .25); } else if (s > 1) q(r < .5 ? 'boomM0' : 'boomM1', { base: 'boomM' }); else q(r < .5 ? 'boomS0' : 'boomS1', { base: 'boomS', rate: s < .8 ? 1.25 : 1 }); break; }
+        case 'coin': { const t = this.ctx.currentTime; this.cn = t - (this.ct || 0) < .5 ? Math.min((this.cn || 0) + 1, 12) : 0; this.ct = t; q('coin', { rate: 2 ** ([0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24, 26, 28][this.cn] / 24) }); break; }
+        case 'sing': q('sing', { rate: 2 ** ([0, 3, 5, 7, 10][e.a] / 12) }); break; case 'phase': q('roar', { rate: .95 }); q('boomL', { vol: .7 }); break; case 'die': q('die'); this.dip(.25, .8); break; case 'notice': q('notice', { pan: 0 }); this.dip(.4, .7); break; case 'bossend': q('bossend', { pan: 0 }); break; case 'behind': q('behind', { pan: 0 }); break; case 'wavedone': break; case 'partoff': q('boomL', { rate: 1.1 }); break;
+        default: if (this.fx[e.e]) q(e.e);
+      }
+    }
+  }
+}
