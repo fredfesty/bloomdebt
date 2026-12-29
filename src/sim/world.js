@@ -4,7 +4,7 @@ import { maxHull } from './shop.js';
 import { makeBoss } from './boss.js';
 export const DT = 1 / 60, SCROLL = 3.3, VH = 9.3, VW = 15.6;
 export const THRUST = [{ name: 'STEADY', v: 9 }, { name: 'BRISK', v: 12.5 }, { name: 'URGENT', v: 16.5 }];
-export const LEVELS = [{ name: 'TRAINEE', hp: .72, bul: .78, rate: .72, dmg: .6, price: .85 }, { name: 'BAILIFF', hp: 1, bul: 1, rate: 1, dmg: 1, price: 1 }, { name: 'MERCILESS', hp: 1.3, bul: 1.22, rate: 1.35, dmg: 1.35, price: 1.15 }];
+export const LEVELS = [{ name: 'TRAINEE', hp: .72, bul: .78, rate: .72, dmg: .6, price: .85 }, { name: 'BAILIFF', hp: 1, bul: 1, rate: 1, dmg: 1, price: 1 }, { name: 'MERCILESS', hp: 1.14, bul: 1.2, rate: 1.2, dmg: 1.2, price: 1 }];
 //            hp, radius, contact damage, dues, score
 export const FOES = { spinner: [2, .7, 12, 8, 100], snap: [4, .75, 14, 12, 150], puff: [5, .75, 12, 14, 200], burr: [8, .7, 18, 14, 200], gourd: [70, 1.25, 26, 130, 1500], turret: [14, .8, 14, 32, 400], bramble: [26, .7, 18, 90, 1200], radish: [5, .6, 20, 12, 200], cone: [52, .95, 24, 100, 1200], tumbler: [16, 1.05, 22, 26, 300], pitcher: [80, 1.2, 24, 140, 1600], snowdrop: [9, .85, 14, 18, 250], drift: [7, .8, 14, 16, 200], crate: [6, .7, 0, 0, 100], seed: [1, .35, 8, 0, 20], mini: [6, .7, 14, 8, 80] };
 export class World {
